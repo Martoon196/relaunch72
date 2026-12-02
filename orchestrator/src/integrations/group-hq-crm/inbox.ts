@@ -11,6 +11,7 @@ import { readOwnerWhatsapp } from './whatsapp-reader.js';
 import { OwnerWhatsAppCommands, OwnerWhatsAppError, isOwnerWhatsAppAction } from './whatsapp-owner.js';
 import { LeadRelayCrmFeed, type LeadRelayFeedStatus } from '../leadrelay/crm-feed.js';
 import type { EmailProtectionService } from '../../email-protection/service.js';
+import { GroupHqStaffCrm, StaffCrmError, createStaffCrmRunner, isStaffAction, resolveStaffActor, type StaffActor, type StaffMessageTransport } from './staff.js';
 
 export const GROUP_HQ_INBOX_CRM_PATH = '/api/group-hq/inbox/crm';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -121,30 +122,52 @@ export interface InboxCrmOptions {
   leadrelayFeed?: Pick<LeadRelayCrmFeed, 'status'>;
   /** Sender protection's founder lines (0156): read only, from the database. */
   emailProtection?: Pick<EmailProtectionService, 'founderToday'>;
+  /** Named staff (0160): a runner that revalidates the actor's own write access in every transaction. */
+  staffRunner?: CrmTransactionRunner;
+  /** Named staff (0160): where a staff message goes. Only a test transport exists; without one a message stays queued. */
+  staffTransport?: StaffMessageTransport;
 }
+/** Read-only actions a member of staff may call besides the staff actions themselves. */
+const STAFF_READS = new Set(['leads', 'contact', 'search']);
 const LEADRELAY_FEED_OFF = new LeadRelayCrmFeed({ state: 'off' });
 
 export class GroupHqInboxCrmService {
   private readonly commands: CrmCommandService;
   private readonly owner: OwnerWhatsAppCommands;
+  private readonly staff?: GroupHqStaffCrm;
   constructor(private readonly readPool: Pick<Pool, 'connect'>, private readonly runner: CrmTransactionRunner,
               private readonly config: InboxCrmConfig, private readonly options: InboxCrmOptions = {}) {
     this.commands = new CrmCommandService({ transactionRunner: runner });
     this.owner = new OwnerWhatsAppCommands(runner, config.mhpWhatsappOwnerSends === true, config.mhpWhatsappManualReplies === true);
+    if (options.staffRunner) this.staff = new GroupHqStaffCrm(options.staffRunner, options.staffTransport);
   }
-  private async context(actorEmail: string, brand: string, requestId: string): Promise<{ context: DatabaseRequestContext; scope: InboxCrmScope }> {
+  /**
+   * Resolve the signed Group HQ identity to the canonical RL72 user for this brand, on the server, for every call.
+   * The person's own active membership wins (0160). Without one, only a configured founder alias is accepted and it
+   * acts as the brand owner, exactly as before 0160. Anyone else is refused.
+   */
+  private async context(actorEmail: string, brand: string, requestId: string, claimedUserId?: string)
+      : Promise<{ context: DatabaseRequestContext; scope: InboxCrmScope; actor: StaffActor; alias: boolean }> {
     const scope = this.config.scopes[brand];
-    if (!scope || !scope.actorEmails.includes(actorEmail.toLowerCase())) throw new InboxCrmError(403, 'forbidden_scope');
-    const context = requestDatabaseContext({ workspaceId: scope.workspaceId, userId: scope.ownerUserId, requestId });
-    const allowed = await withTransaction(this.readPool, context, async tx => {
-      const result = await tx.query<{ allowed: boolean }>(`/* group-hq.inbox.scope */
-        SELECT app_private.can_manage_workspace($1::uuid,$2::uuid)
-          AND EXISTS(SELECT 1 FROM app.workspaces w WHERE w.id=$2::uuid AND w.organization_id=$3::uuid AND w.status='active') AS allowed`,
-        [scope.ownerUserId, scope.workspaceId, scope.organizationId]);
-      return result.rows.length === 1 && result.rows[0]!.allowed === true;
-    }, { readOnly: true });
-    if (!allowed) throw new InboxCrmError(403, 'forbidden_scope');
-    return { context, scope };
+    if (!scope) throw new InboxCrmError(403, 'forbidden_scope');
+    const alias = scope.actorEmails.includes(actorEmail.toLowerCase());
+    const found = await resolveStaffActor(this.readPool, actorEmail, scope.workspaceId, requestId);
+    let actor: StaffActor | null = found === 'unavailable' ? null : found;
+    if (alias && (!actor || !actor.canManage)) {
+      const ownerContext = requestDatabaseContext({ workspaceId: scope.workspaceId, userId: scope.ownerUserId, requestId });
+      const allowed = await withTransaction(this.readPool, ownerContext, async tx => {
+        const result = await tx.query<{ allowed: boolean }>(`/* group-hq.inbox.scope */
+          SELECT app_private.can_manage_workspace($1::uuid,$2::uuid)
+            AND EXISTS(SELECT 1 FROM app.workspaces w WHERE w.id=$2::uuid AND w.organization_id=$3::uuid AND w.status='active') AS allowed`,
+          [scope.ownerUserId, scope.workspaceId, scope.organizationId]);
+        return result.rows.length === 1 && result.rows[0]!.allowed === true;
+      }, { readOnly: true });
+      actor = allowed ? { userId: scope.ownerUserId, name: `${scope.label} owner`, role: 'owner', canManage: true, via: 'owner_alias' } : null;
+    }
+    if (!actor) throw new InboxCrmError(403, 'forbidden_scope');
+    if (claimedUserId !== undefined && claimedUserId !== actor.userId) throw new InboxCrmError(409, 'actor_mismatch');
+    const context = requestDatabaseContext({ workspaceId: scope.workspaceId, userId: actor.userId, requestId });
+    return { context, scope, actor, alias };
   }
 
   async execute(input: unknown): Promise<unknown> {
@@ -152,7 +175,16 @@ export class GroupHqInboxCrmService {
     const actorEmail = text(input.actorEmail, 254).toLowerCase();
     const requestId = uuid(input.requestId);
     const brand = text(input.brand, 12);
-    const { context, scope } = await this.context(actorEmail, brand, requestId);
+    const claimed = input.actorUserId == null ? undefined : uuid(input.actorUserId);
+    const { context, scope, actor, alias } = await this.context(actorEmail, brand, requestId, claimed);
+    if (isStaffAction(input.action)) {
+      if (!this.staff) throw new InboxCrmError(503, 'staff_unavailable');
+      try { return await this.staff.execute(input.action, input, { brand, workspaceId: scope.workspaceId }, actor, requestId); }
+      catch (error) { if (error instanceof StaffCrmError) throw new InboxCrmError(error.status, error.code); throw error; }
+    }
+    // Everything else is the founder's owner path, unchanged: a configured founder alias acting as owner or admin.
+    if (!STAFF_READS.has(String(input.action)) && !(alias && actor.canManage)) throw new InboxCrmError(403, 'owner_only');
+    const reader = this.options.staffRunner ?? this.runner;
     if (isOwnerWhatsAppAction(input.action)) {
       // The send runs as the MHP owner in the MHP workspace; the actor must be an MHP actor as well as this brand's.
       const mhp = this.config.scopes.mhp;
@@ -204,7 +236,7 @@ export class GroupHqInboxCrmService {
     }
     if (input.action === 'contact') {
       const contactId=uuid(input.contactId);
-      return this.runner.run(context,async tx=>{
+      return reader.run(context,async tx=>{
         const contact=await tx.query(`SELECT id,display_name AS name,lifecycle_status AS lifecycle,source
           FROM app.contacts WHERE id=$1::uuid AND workspace_id=app_private.current_workspace_id() AND deleted_at IS NULL`,[contactId]);
         if(contact.rows.length!==1)throw new InboxCrmError(404,'contact_not_found');
@@ -216,7 +248,7 @@ export class GroupHqInboxCrmService {
     }
     if (input.action === 'search') {
       const query = text(input.query, 200).trim();
-      return this.runner.run(context, async tx => {
+      return reader.run(context, async tx => {
         const result = await tx.query(`/* group-hq.inbox.contact-search */
           SELECT id,display_name AS name FROM app.contacts WHERE workspace_id=app_private.current_workspace_id()
            AND deleted_at IS NULL AND lifecycle_status<>'archived' AND position(lower($1) in lower(display_name))>0
@@ -231,7 +263,7 @@ export class GroupHqInboxCrmService {
       const cursor = input.cursor == null ? null : leadCursor(input.cursor);
       const limit = input.limit == null ? LEADS_PAGE_MAX : input.limit;
       if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > LEADS_PAGE_MAX) throw new InboxCrmError(400, 'invalid_request');
-      return this.runner.run(context, async tx => {
+      return reader.run(context, async tx => {
         const result = await tx.query<LeadRow>(`/* group-hq.inbox.leads */
           SELECT c.id, c.display_name AS name, c.source, c.lifecycle_status AS lifecycle, c.created_at, c.updated_at,
             to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at,
@@ -283,7 +315,7 @@ export class GroupHqInboxCrmService {
     return this.runner.run(context, async tx => {
       const repository = new CrmPgRepository(tx);
       const claim = await repository.claimCommand({ id: randomUUID(), commandName: `ghq.inbox.${input.action}`,
-        commandKey: key, requestId, actorUserId: scope.ownerUserId, payloadHash, createdAt: new Date().toISOString() });
+        commandKey: key, requestId, actorUserId: actor.userId, payloadHash, createdAt: new Date().toISOString() });
       if (!Buffer.from(claim.payloadHash).equals(payloadHash)) throw new InboxCrmError(409, 'request_conflict');
       if (!claim.inserted) {
         if (claim.status !== 'succeeded') throw new InboxCrmError(409, 'request_in_progress');
@@ -310,7 +342,7 @@ export class GroupHqInboxCrmService {
       await tx.query(`/* group-hq.inbox.activity */ INSERT INTO app.activities
         (id,workspace_id,contact_id,activity_type,channel,actor_kind,actor_user_id,subject,body,metadata,request_id,correlation_id,occurred_at,created_at)
         VALUES($1::uuid,app_private.current_workspace_id(),$2::uuid,$3,'social','user',$4::uuid,$5,$6,$7::jsonb,$8,$9,$10::timestamptz,$11::timestamptz)`,
-        [activityId,contactId,input.action === 'link' ? 'social.conversation.linked' : 'social.message.recorded',scope.ownerUserId,
+        [activityId,contactId,input.action === 'link' ? 'social.conversation.linked' : 'social.message.recorded',actor.userId,
          input.action === 'link' ? `${origin.channel} conversation linked` : `${origin.channel} · ${message!.direction === 'outgoing' ? 'Sent' : 'Received'}`,
          message?.body ?? null,JSON.stringify({ source: 'growth_hq_inbox', channel: origin.channel, accountId: origin.accountId,
            threadId: origin.threadId, actorEmail, providerEvidence: 'connector_assertion', messageId: message?.id ?? null,
@@ -351,7 +383,8 @@ function reply(res: ServerResponse, status: number, value: unknown) {
 }
 export function createGroupHqInboxCrmMount(readPool: Pick<Pool,'connect'>, commandPool: Pick<Pool,'connect'>, config: InboxCrmConfig,
   options: InboxCrmOptions = {}) {
-  const service = new GroupHqInboxCrmService(readPool,createInboxCrmRunner(commandPool),config,options);
+  const service = new GroupHqInboxCrmService(readPool,createInboxCrmRunner(commandPool),config,
+    { staffRunner: createStaffCrmRunner(commandPool), ...options });
   return { async handle(req: IncomingMessage,res: ServerResponse,url: URL) {
     if (req.method !== 'POST' || url.pathname !== GROUP_HQ_INBOX_CRM_PATH || url.search) return reply(res,404,{ error:'not_found' });
     try {
