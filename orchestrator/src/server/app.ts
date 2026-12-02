@@ -31,6 +31,7 @@ import { POSTMARK_BOUNCE_WEBHOOK_PREFIX, type PostmarkBounceWebhook } from '../e
 import { entitlementForOrder, type BuildEntitlement } from './entitlements.js';
 import { oneOffCheckoutBlockers, subscriptionCheckoutBlockers } from './readiness.js';
 import { canonicalIntake } from '../intake/canonical.js';
+import { KPUK_BRIEF_INTAKE_PATH, KPUK_BRIEF_MAX_BYTES, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
 import {
   PROPERTY_PREDATOR_EXTERNAL_EVENT_PATH,
   type PropertyPredatorExternalEventBridgeMount,
@@ -88,6 +89,7 @@ export interface AppDeps {
   /** PP-only, fixed-scope read bridge for the founder's Group HQ. */
   groupHqCrm?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
   groupHqInboxCrm?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
+  kpukBriefIntake?: KpukBriefIntake;
   /** Founder-only webinar listing for Group HQ's Webinars section (same bearer token as the CRM read bridge). */
   groupHqWebinars?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
   /** Signed unsubscribe for PP follow-up emails (0152); absent until the run store is composed. */
@@ -339,6 +341,21 @@ export function createApp(deps: AppDeps) {
       return;
     }
 
+    if (url.pathname === KPUK_BRIEF_INTAKE_PATH) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!deps.kpukBriefIntake || req.method !== 'POST' || url.search) return send(res, 404, { error: 'not_found' });
+      if (activePortalRequests >= portalMaxConcurrentRequests) return sendPortalRuntimeStatus(res, 429);
+      activePortalRequests += 1;
+      try {
+        const body = await readBody(req, KPUK_BRIEF_MAX_BYTES);
+        const result = await deps.kpukBriefIntake.receive(req.headers['x-kpuk-timestamp'], req.headers['x-kpuk-signature'], body);
+        send(res, result.status, result.body);
+      } catch (error) {
+        if (error instanceof BodyTooLargeError) send(res, 413, SAFE_ERROR.bodyTooLarge);
+        else if (!res.headersSent) send(res, 503, { error: 'temporarily_unavailable' });
+      } finally { activePortalRequests -= 1; }
+      return;
+    }
     if (url.pathname === '/api/group-hq/inbox/crm') {
       if (!deps.groupHqInboxCrm) { send(res, 503, { error: 'inbox_crm_not_configured' }); return; }
       if (activePortalRequests >= portalMaxConcurrentRequests) { sendPortalRuntimeStatus(res, 429); return; }
