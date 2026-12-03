@@ -10,19 +10,22 @@ import { createWordPressLeadIntake, loadWordPressLeadConfig, WORDPRESS_LEAD_INTA
 import { createApp, type AppDeps } from '../../src/server/app.js';
 import { assertDisposableTestDatabase, testDatabaseSkipReason } from './database-helper.js';
 
-test('WordPress Mentoring intake binds the configured site and form, preserves bad phones and replays once', { skip: testDatabaseSkipReason() }, async () => {
+test('WordPress forms bind to the configured site and keep separate follow-ups on retry', { skip: testDatabaseSkipReason() }, async () => {
   const url = process.env.TEST_DATABASE_URL!;
   assertDisposableTestDatabase(url);
   const seed = new Client({ connectionString: url });
   await seed.connect();
   const organizationId = randomUUID(), workspaceId = randomUUID(), ownerUserId = randomUUID(), actorUserId = randomUUID();
   const pipelineId = randomUUID(), stageId = randomUUID(), siteId = randomUUID(), formId = 'test-mentoring';
+  const capitalFormId = 'test-capital-partner';
   const secret = 'local-wordpress-intake-key-' + 'a'.repeat(24);
   const env = { R72_PIUK_WP_LEAD_SECRET: secret, R72_PIUK_WP_LEAD_ACTOR_USER_ID: actorUserId, R72_PIUK_WP_LEAD_SITE_ID: siteId, R72_PIUK_WP_LEAD_FORM_ID: formId };
   const inbox = { secret: 'group-hq-test-key-' + 'b'.repeat(24), scopes: {
     piuk: { label: 'Prop Invest UK', organizationId, workspaceId, ownerUserId, pipelineId, stageId, actorEmails: ['owner@example.test'] },
   } };
   assert.equal(loadWordPressLeadConfig({}, inbox), undefined);
+  assert.equal(loadWordPressLeadConfig(env, inbox)?.capitalFormId, undefined);
+  assert.equal(loadWordPressLeadConfig({ ...env, R72_PIUK_WP_CAPITAL_FORM_ID: formId }, inbox)?.capitalFormId, undefined);
   assert.throws(() => loadWordPressLeadConfig({ ...env, R72_PIUK_WP_LEAD_SECRET: inbox.secret }, inbox));
   assert.throws(() => loadWordPressLeadConfig({ ...env, R72_KPUK_BRIEF_INTAKE_SECRET: secret }, inbox));
   assert.throws(() => loadWordPressLeadConfig({ ...env, R72_PIUK_WP_LEAD_ACTOR_USER_ID: ownerUserId }, inbox));
@@ -32,7 +35,8 @@ test('WordPress Mentoring intake binds the configured site and form, preserves b
     await client.query('SET ROLE r72_crm_command');
     return { query: client.query.bind(client), release() { void client.end(); } };
   } } as unknown as Pick<Pool, 'connect'>;
-  const wordPressLeadIntake = createWordPressLeadIntake(loadWordPressLeadConfig(env, inbox)!, createPgCrmTransactionRunner(commandPool));
+  const config = loadWordPressLeadConfig({ ...env, R72_PIUK_WP_CAPITAL_FORM_ID: capitalFormId }, inbox)!;
+  const wordPressLeadIntake = createWordPressLeadIntake(config, createPgCrmTransactionRunner(commandPool));
   const server = createServer(createApp({ wordPressLeadIntake, cfg: { dataDir: '/tmp/unused' } as AppDeps['cfg'],
     stripe: {} as AppDeps['stripe'], orders: {} as AppDeps['orders'], now: () => new Date().toISOString(), kickPipeline: () => 'unused' }));
   try {
@@ -77,6 +81,26 @@ test('WordPress Mentoring intake binds the configured site and form, preserves b
     assert.ok(leads.rows.every(row => row.source === 'piuk:thrive_mentoring' && row.actor_user_id === actorUserId
       && row.assignee_user_id === ownerUserId && row.stage_id === stageId));
     assert.match(leads.rows.find(row => row.display_name === 'NeedsReview')?.description, /Check the number from the form: ask me by email/);
+
+    const capital = { ...event('Capital', ''), formId: capitalFormId };
+    assert.equal((await post({ ...capital, siteId: randomUUID() })).status, 403);
+    for (const fixture of [capital, capital]) {
+      const response = await post(fixture);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { eventId: fixture.eventId, status: 'accepted' });
+    }
+    const otherEnquiry = { ...first, eventId: randomUUID(), formId: capitalFormId };
+    assert.equal((await post(otherEnquiry)).status, 200);
+    const capitalTasks = await seed.query(`SELECT c.display_name, c.source, t.title, o.name FROM app.contacts c
+      JOIN app.opportunities o ON o.contact_id=c.id JOIN app.tasks t ON t.opportunity_id=o.id
+      WHERE c.workspace_id=$1 AND t.title='Follow up Prop Invest UK capital-partner registration'
+      ORDER BY c.display_name`, [workspaceId]);
+    assert.deepEqual(capitalTasks.rows, [
+      { display_name: 'Capital', source: 'piuk:thrive_capital_partner', title: 'Follow up Prop Invest UK capital-partner registration',
+        name: 'Capital-partner registration · Capital' },
+      { display_name: 'Local', source: 'piuk:thrive_mentoring', title: 'Follow up Prop Invest UK capital-partner registration',
+        name: 'Capital-partner registration · Local' },
+    ]);
   } finally {
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     try {

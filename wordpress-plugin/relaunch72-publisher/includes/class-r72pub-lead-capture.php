@@ -1,5 +1,5 @@
 <?php
-/** Opt-in Lead Capture for the selected Thrive form. */
+/** Opt-in Lead Capture for configured Thrive forms. */
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -28,6 +28,7 @@ class R72Pub_Lead_Capture {
 		return wp_parse_args( get_option( self::OPTION, array() ), array(
 			'enabled' => false, 'mode' => 'api', 'form_path' => '', 'form_id' => '', 'email_path' => '',
 			'name_path' => '', 'phone_path' => '', 'pilot_email' => '', 'phone_format_element' => '',
+			'secondary_form_id' => '', 'secondary_pilot_email' => '',
 		) );
 	}
 
@@ -95,11 +96,24 @@ class R72Pub_Lead_Capture {
 	/** Definition and queue preparation happen only on an explicit admin save. */
 	public static function save( array $settings, $secret ) {
 		$settings['mode'] = $settings['mode'] ?? 'api';
+		$settings['secondary_form_id'] = $settings['secondary_form_id'] ?? '';
+		$settings['secondary_pilot_email'] = $settings['secondary_pilot_email'] ?? '';
 		$phone_format_element = $settings['phone_format_element'] ?? '';
 		if ( ! in_array( $settings['mode'], array( 'api', 'webhook' ), true )
-			|| ( '' !== $settings['form_id'] && ! preg_match( '/^[a-zA-Z0-9_-]{1,100}$/D', $settings['form_id'] ) )
-			|| ( '' !== $settings['pilot_email'] && ! is_email( $settings['pilot_email'] ) )
 			|| ( '' !== $phone_format_element && ! self::valid_phone_format( $phone_format_element, $settings['phone_path'] ) ) ) {
+			return false;
+		}
+		foreach ( array( 'form_id', 'secondary_form_id' ) as $key ) {
+			if ( '' !== $settings[ $key ] && ! preg_match( '/^[a-zA-Z0-9_-]{1,100}$/D', $settings[ $key ] ) ) {
+				return false;
+			}
+		}
+		foreach ( array( 'pilot_email', 'secondary_pilot_email' ) as $key ) {
+			if ( '' !== $settings[ $key ] && ! is_email( $settings[ $key ] ) ) {
+				return false;
+			}
+		}
+		if ( '' !== $settings['secondary_form_id'] && $settings['secondary_form_id'] === $settings['form_id'] ) {
 			return false;
 		}
 		foreach ( array( 'form_path', 'email_path', 'name_path', 'phone_path' ) as $key ) {
@@ -203,12 +217,27 @@ class R72Pub_Lead_Capture {
 		) );
 	}
 
+	private static function webhook_pilot( $form_id, array $settings ) {
+		if ( '' === $form_id ) {
+			return null;
+		}
+		if ( 'webhook' === $settings['mode'] && $form_id === $settings['form_id'] ) {
+			return $settings['pilot_email'];
+		}
+		return $form_id === $settings['secondary_form_id'] ? $settings['secondary_pilot_email'] : null;
+	}
+
+	public static function has_webhook( $form_id ) {
+		return null !== self::webhook_pilot( $form_id, self::settings() );
+	}
+
 	public static function authenticate_webhook( WP_REST_Request $request ) {
 		$settings = self::settings();
-		if ( ! $settings['enabled'] || 'webhook' !== $settings['mode'] || ( $request->get_url_params()['form'] ?? '' ) !== $settings['form_id'] ) {
+		$form_id = $request->get_url_params()['form'] ?? '';
+		if ( ! $settings['enabled'] || null === self::webhook_pilot( $form_id, $settings ) ) {
 			return new WP_Error( 'r72_lead_not_found', __( 'Lead capture is unavailable for this form.', 'relaunch72-publisher' ), array( 'status' => 404 ) );
 		}
-		$key = self::webhook_key( $settings['form_id'] );
+		$key = self::webhook_key( $form_id );
 		if ( '' === $key || ! hash_equals( $key, (string) $request->get_header( 'x-r72-thrive-key' ) ) ) {
 			return new WP_Error( 'r72_lead_unauthorised', __( 'Webhook authentication failed.', 'relaunch72-publisher' ), array( 'status' => 401 ) );
 		}
@@ -222,20 +251,25 @@ class R72Pub_Lead_Capture {
 		$fields = $request->get_json_params();
 		$email = is_string( $fields['email'] ?? null ) ? strtolower( trim( $fields['email'] ) ) : '';
 		$settings = self::settings();
-		if ( ! self::accepts_email( $email, $settings ) ) {
+		$form_id = $request->get_url_params()['form'] ?? '';
+		$pilot = self::webhook_pilot( $form_id, $settings );
+		if ( ! $settings['enabled'] || null === $pilot ) {
+			return new WP_Error( 'r72_lead_not_found', __( 'Lead capture is unavailable for this form.', 'relaunch72-publisher' ), array( 'status' => 404 ) );
+		}
+		if ( ! self::accepts_email( $email, $pilot ) ) {
 			return new WP_Error( 'r72_lead_email', __( 'This form needs an email address accepted by its current settings.', 'relaunch72-publisher' ), array( 'status' => 422 ) );
 		}
 		$name = is_string( $fields['name'] ?? null ) ? $fields['name'] : '';
 		$phone = is_string( $fields['phone'] ?? null ) ? $fields['phone'] : '';
-		if ( '1' !== get_option( self::SCHEMA ) || ! self::queue( $settings['form_id'], $email, $name, $phone ) ) {
+		if ( '1' !== get_option( self::SCHEMA ) || ! self::queue( $form_id, $email, $name, $phone ) ) {
 			return new WP_Error( 'r72_lead_queue_unavailable', __( 'We could not save the enquiry. Please try again.', 'relaunch72-publisher' ), array( 'status' => 503 ) );
 		}
 		return new WP_REST_Response( array( 'status' => 'queued' ), 200, array( 'Cache-Control' => 'no-store' ) );
 	}
 
-	private static function accepts_email( $email, array $settings ) {
+	private static function accepts_email( $email, $pilot ) {
 		return strlen( $email ) <= 320 && is_email( $email )
-			&& ( '' === $settings['pilot_email'] || $email === $settings['pilot_email'] );
+			&& ( '' === $pilot || $email === $pilot );
 	}
 
 	public static function capture( $post ) {
@@ -245,7 +279,7 @@ class R72Pub_Lead_Capture {
 			return;
 		}
 		$email = strtolower( trim( self::mapped_value( $post, $settings['email_path'] ) ) );
-		if ( ! self::accepts_email( $email, $settings ) ) {
+		if ( ! self::accepts_email( $email, $settings['pilot_email'] ) ) {
 			return;
 		}
 		self::queue( $settings['form_id'], $email, self::mapped_value( $post, $settings['name_path'] ), self::mapped_value( $post, $settings['phone_path'] ) );
@@ -279,6 +313,19 @@ class R72Pub_Lead_Capture {
 		return false !== $saved;
 	}
 
+	/** Use the same per-form pilot scope when delivering and retrying saved rows. */
+	private static function queue_scope( array $settings ) {
+		$condition = "(form_id=%s AND (%s='' OR email_hash=%s))";
+		$pilot = '' === $settings['pilot_email'] ? '' : hash( 'sha256', $settings['pilot_email'] );
+		$args = array( $settings['form_id'], $pilot, $pilot );
+		if ( '' !== $settings['secondary_form_id'] ) {
+			$secondary_pilot = '' === $settings['secondary_pilot_email'] ? '' : hash( 'sha256', $settings['secondary_pilot_email'] );
+			$args = array_merge( $args, array( $settings['secondary_form_id'], $secondary_pilot, $secondary_pilot ) );
+			$condition .= " OR {$condition}";
+		}
+		return array( '(' . $condition . ')', $args );
+	}
+
 	public static function deliver() {
 		$settings = self::settings();
 		$secret   = self::secret();
@@ -288,10 +335,10 @@ class R72Pub_Lead_Capture {
 		global $wpdb;
 		$table = self::table();
 		$now   = time();
-		$pilot = '' === $settings['pilot_email'] ? '' : hash( 'sha256', $settings['pilot_email'] );
+		list( $scope, $scope_args ) = self::queue_scope( $settings );
 		$rows  = $wpdb->get_results( $wpdb->prepare( "SELECT event_id,body,attempts FROM {$table}
-			WHERE status='pending' AND available_at<=%d AND form_id=%s AND (%s='' OR email_hash=%s)
-			ORDER BY available_at,event_id LIMIT 5", $now, $settings['form_id'], $pilot, $pilot ), ARRAY_A );
+			WHERE status='pending' AND available_at<=%d AND {$scope}
+			ORDER BY available_at,event_id LIMIT 5", array_merge( array( $now ), $scope_args ) ), ARRAY_A );
 		foreach ( $rows as $row ) {
 			$claim = wp_generate_uuid4();
 			$won = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET claim_id=%s,attempts=attempts+1,available_at=%d
@@ -354,8 +401,8 @@ class R72Pub_Lead_Capture {
 		}
 		global $wpdb;
 		$table = self::table();
-		$pilot = '' === $settings['pilot_email'] ? '' : hash( 'sha256', $settings['pilot_email'] );
+		list( $scope, $scope_args ) = self::queue_scope( $settings );
 		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET status='pending',attempts=0,available_at=%d,claim_id='',last_error=''
-			WHERE status='review' AND form_id=%s AND (%s='' OR email_hash=%s)", time(), $settings['form_id'], $pilot, $pilot ) );
+			WHERE status='review' AND {$scope}", array_merge( array( time() ), $scope_args ) ) );
 	}
 }

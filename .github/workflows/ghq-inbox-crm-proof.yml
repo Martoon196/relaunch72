@@ -1,7 +1,7 @@
 name: Growth HQ inbox CRM exact-source gate
 on:
   push:
-    branches: [codex/kpuk-deal-check-crm-intake, codex/hello-new-home-crm, codex/ghq-inbox-crm-20261106, codex/r72-ghq-wa-004-integration, 'codex/mhp-wa-inbox-005a-*', claude/serene-brahmagupta-h1m8yc, codex/webinars-ghq-leads-20261109, claude/whatsapp-contact-send, claude/youthful-hypatia-ov5q08]
+    branches: [codex/piuk-capital-partner-intake, codex/kpuk-deal-check-crm-intake, codex/hello-new-home-crm, codex/ghq-inbox-crm-20261106, codex/r72-ghq-wa-004-integration, 'codex/mhp-wa-inbox-005a-*', claude/serene-brahmagupta-h1m8yc, codex/webinars-ghq-leads-20261109, claude/whatsapp-contact-send, claude/youthful-hypatia-ov5q08]
 permissions:
   contents: read
 jobs:
@@ -50,7 +50,7 @@ jobs:
           TEST_DATABASE_URL: postgresql://ci_migrator:ci-owner-test-only@127.0.0.1:5432/relaunch72_test
           TEST_DATABASE_RESET_CONFIRM: reset-disposable-branch
           RELAUNCH72_DATABASE_INTEGRATION: explicit-disposable-run
-        run: node --import tsx --test --test-concurrency=1 test/db/group-hq-inbox-crm.integration.test.ts test/db/mhp-wa-direct-inbox.integration.test.ts test/db/mhp-wa-owner-one-to-one.integration.test.ts test/db/mhp-event-whatsapp.integration.test.ts test/db/group-hq-staff-crm.integration.test.ts test/db/hnh-lead-intake.integration.test.ts test/db/kpuk-brief-intake.integration.test.ts
+        run: node --import tsx --test --test-concurrency=1 test/db/group-hq-inbox-crm.integration.test.ts test/db/mhp-wa-direct-inbox.integration.test.ts test/db/mhp-wa-owner-one-to-one.integration.test.ts test/db/mhp-event-whatsapp.integration.test.ts test/db/group-hq-staff-crm.integration.test.ts test/db/hnh-lead-intake.integration.test.ts test/db/kpuk-brief-intake.integration.test.ts test/db/wordpress-lead-intake.integration.test.ts
       - name: Signed WhatsApp transcript and messaging evidence under the web role
         working-directory: orchestrator
         env:

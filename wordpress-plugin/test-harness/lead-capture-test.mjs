@@ -108,3 +108,45 @@ test('the first-party webhook saves before acknowledging and retries with the sa
     assert.equal(headers['X-R72-Lead-Signature'], createHmac('sha256', key).update(`${headers['X-R72-Lead-Timestamp']}\nPOST\n${path}\n${body}`).digest('hex'));
   }
 });
+
+test('Mentoring and capital-partner webhooks maintain separate keys, pilot scopes and queues', async () => {
+  const settings = { enabled: true, mode: 'webhook', form_id: 'mentoring-native', form_path: '', email_path: '',
+    name_path: '', phone_path: '', pilot_email: '', secondary_form_id: 'capital-partner', secondary_pilot_email: 'capital@example.test' };
+  const siteId = (await action({})).site_id;
+  const formKey = formId => createHmac('sha256', key).update(`r72pub:thrive-webhook:v1:${siteId}:${formId}`).digest('hex');
+  const applicant = { email: settings.secondary_pilot_email, name: 'Two enquiries', phone: '' };
+  const post = (formId, header = formKey(formId), body = applicant) => fetch(`${url}/?rest_route=/r72pub/v1/thrive-leads/${formId}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-r72-thrive-key': header }, body: JSON.stringify(body),
+  });
+
+  assert.equal((await action({ settings: { ...settings, secondary_form_id: settings.form_id } })).saved, false);
+  assert.equal((await post(settings.secondary_form_id)).status, 404);
+  assert.equal((await action({ settings })).saved, true);
+  assert.equal((await post(settings.secondary_form_id, formKey(settings.form_id))).status, 401);
+  assert.equal((await post(settings.secondary_form_id, formKey(settings.secondary_form_id), { ...applicant, email: 'outside-pilot@example.test' })).status, 422);
+  for (const formId of [settings.form_id, settings.secondary_form_id, settings.secondary_form_id]) {
+    assert.equal((await post(formId)).status, 200);
+  }
+  const queued = (await action({})).rows.filter(row => row.status === 'pending').map(row => JSON.parse(row.body));
+  assert.deepEqual(queued.map(event => event.formId).sort(), [settings.secondary_form_id, settings.form_id].sort());
+  assert.ok(queued.every(event => event.lead.email === applicant.email && event.lead.phone === ''));
+  const capital = queued.find(event => event.formId === settings.secondary_form_id);
+
+  assert.equal((await action({ settings: { ...settings, secondary_form_id: '' } })).saved, true);
+  assert.equal((await post(settings.secondary_form_id)).status, 404);
+  const primaryOnly = await action({ delivery: 'accepted' });
+  assert.deepEqual(primaryOnly.requests.map(request => JSON.parse(request.body).formId), [settings.form_id]);
+  assert.equal(Number(primaryOnly.counts.pending), 1);
+
+  assert.equal((await action({ settings })).saved, true);
+  const review = await action({ delivery: 'needs_review' });
+  assert.equal(JSON.parse(review.requests[0].body).eventId, capital.eventId);
+  assert.equal(Number(review.counts.review), 1);
+  assert.equal((await action({ settings: { ...settings, secondary_pilot_email: 'other@example.test' } })).saved, true);
+  assert.equal(Number((await action({ retry: true })).counts.review), 1);
+  assert.equal((await action({ settings })).saved, true);
+  assert.equal(Number((await action({ retry: true })).counts.pending), 1);
+  const delivered = await action({ delivery: 'accepted' });
+  assert.deepEqual(delivered.requests.map(request => JSON.parse(request.body).eventId), [capital.eventId]);
+  assert.equal(Number(delivered.counts.pending ?? 0), 0);
+});
