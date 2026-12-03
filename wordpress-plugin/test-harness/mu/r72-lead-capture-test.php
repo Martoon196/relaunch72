@@ -44,6 +44,7 @@ add_action( 'rest_api_init', function () {
 				R72Pub_Lead_Capture::retry_review();
 			}
 			$out['counts'] = R72Pub_Lead_Capture::counts();
+			$out['site_id'] = R72Pub_Settings::site_id();
 			$out['save_failed'] = (bool) get_transient( 'r72pub_lead_capture_save_failed' );
 			if ( '1' === get_option( R72Pub_Lead_Capture::SCHEMA ) ) {
 				$out['rows'] = $wpdb->get_results( "SELECT body,status,last_error FROM {$table} ORDER BY event_id", ARRAY_A );

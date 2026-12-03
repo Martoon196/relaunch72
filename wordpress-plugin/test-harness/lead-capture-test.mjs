@@ -66,3 +66,45 @@ test('the public formatter is opt-in and its settings contain no pilot address o
   assert.equal((await action({ settings: { ...settings, phone_format_element: '' } })).saved, true);
   assert.doesNotMatch(await html(), /thrive-phone-format\.js/);
 });
+
+test('the first-party webhook saves before acknowledging and retries with the same signed enquiry', async () => {
+  const settings = { enabled: true, mode: 'webhook', form_id: 'mentoring-native', form_path: '', email_path: '',
+    name_path: '', phone_path: '', pilot_email: 'native-pilot@example.test' };
+  const siteId = (await action({})).site_id;
+  const webhookKey = createHmac('sha256', key).update(`r72pub:thrive-webhook:v1:${siteId}:${settings.form_id}`).digest('hex');
+  const applicant = { email: settings.pilot_email, name: 'Native Test', phone: 'please email me' };
+  const post = (body, header = webhookKey, form = settings.form_id) => fetch(`${url}/?rest_route=/r72pub/v1/thrive-leads/${form}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-r72-thrive-key': header }, body: JSON.stringify(body),
+  });
+
+  assert.equal((await post(applicant)).status, 404);
+  assert.equal((await action({ settings, key })).saved, true);
+  assert.equal((await post(applicant, key)).status, 401);
+  assert.equal((await post(applicant, webhookKey, 'different-form')).status, 404);
+  assert.equal((await post({ ...applicant, email: 'other@example.test' })).status, 422);
+  assert.equal((await post({ ...applicant, name: 'x'.repeat(8193) })).status, 413);
+
+  assert.equal((await action({ settings: { ...settings, form_path: 'form_identifier', email_path: 'email', name_path: 'name', phone_path: 'phone' } })).saved, true);
+  const legacy = { form_identifier: settings.form_id, ...applicant };
+  assert.equal(Number((await action({ submissions: [legacy] })).counts.pending ?? 0), 0);
+  const submitted = await post(applicant);
+  assert.equal(submitted.status, 200);
+  assert.deepEqual(await submitted.json(), { status: 'queued' });
+  assert.equal((await post(applicant)).status, 200);
+  const queued = await action({});
+  assert.equal(Number(queued.counts.pending), 1);
+  const row = queued.rows.find(item => item.status === 'pending');
+  assert.deepEqual(JSON.parse(row.body).lead, applicant);
+
+  const failed = await action({ delivery: 'timeout' });
+  assert.equal(failed.rows.find(item => item.status === 'pending').body, row.body);
+  const accepted = await action({ delivery: 'accepted' });
+  assert.equal(Number(accepted.counts.pending ?? 0), 0);
+  assert.equal(Number(accepted.counts.delivered), Number(queued.counts.delivered) + 1);
+  for (const current of [failed, accepted]) {
+    assert.equal(current.requests.length, 1);
+    const { body, headers } = current.requests[0];
+    assert.equal(body, row.body);
+    assert.equal(headers['X-R72-Lead-Signature'], createHmac('sha256', key).update(`${headers['X-R72-Lead-Timestamp']}\nPOST\n${path}\n${body}`).digest('hex'));
+  }
+});
