@@ -423,6 +423,18 @@ export class CrmPgRepository {
     );
   }
 
+  /** A live (not deleted) contact of the current workspace, locked so a task is never added to one being removed. */
+  async lockLiveContact(contactId: string): Promise<{ id: string } | null> {
+    const result = await this.transaction.query<{ id: string }>(
+      `/* crm.lock-live-contact */
+       SELECT id FROM app.contacts
+       WHERE id = $1 AND workspace_id = app_private.current_workspace_id() AND deleted_at IS NULL
+       FOR UPDATE`,
+      [contactId],
+    );
+    return result.rows[0] ?? null;
+  }
+
   async lockTask(taskId: string): Promise<TaskRecord | null> {
     const result = await this.transaction.query<TaskRow>(
       `/* crm.lock-task */
