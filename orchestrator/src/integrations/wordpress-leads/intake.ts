@@ -60,7 +60,7 @@ function parseEvent(body: Buffer) {
 }
 
 /** Prop Invest UK treats a national number as UK and accepts explicit international numbers. */
-function phonePoint(value: string | null): string | null {
+export function ukPhonePoint(value: string | null): string | null {
   let phone = value?.normalize('NFKC').replace(/^(\+44|0044)\s*\(0\)/u, '$1').replace(/[\s().\-‐‑–—]/gu, '') ?? '';
   if (/^0[1-9]\d{9}$/u.test(phone)) phone = `+44${phone.slice(1)}`;
   if (phone.startsWith('00')) phone = `+${phone.slice(2)}`;
@@ -89,7 +89,7 @@ export function createWordPressLeadIntake(config: WordPressLeadConfig, transacti
     catch { return { status: 400, body: { error: 'invalid_event' } }; }
     if (event.siteId !== config.siteId || event.formId !== config.formId) return { status: 403, body: { error: 'site_or_form_mismatch' } };
 
-    const phone = phonePoint(event.phone);
+    const phone = ukPhonePoint(event.phone);
     const points: LeadContactPointInput[] = [{ kind: 'email', value: event.email }];
     if (phone) points.push({ kind: 'phone', value: phone });
     const name = event.name ?? 'Prop Invest UK applicant';
