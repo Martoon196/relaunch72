@@ -954,6 +954,7 @@ async function main(): Promise<void> {
           marketingWorkspace: runtime.marketingWorkspace,
           webinarLeads: runtime.webinarLeads,
           ...(runtime.bookLeads ? { bookLeads: runtime.bookLeads } : {}),
+          ...(runtime.applicationLeads ? { applicationLeads: runtime.applicationLeads } : {}),
           emailHealth: runtime.emailHealth,
           ownerEmail: runtime.ownerEmail,
           sequences: runtime.sequences,

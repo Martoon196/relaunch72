@@ -19,6 +19,7 @@ import { createMhpMarketingSender, mhpMarketingConfig, type MhpMarketingConfig }
 import { CrmCommandService, createPgCrmTransactionRunner } from '../crm-pg/index.js';
 import { MhpWebinarLeadService, PgMhpWebinarLeadReader } from './webinar-leads-service.js';
 import { MhpBookLeadService, readMhpWorkspaceOwner } from './book-leads-service.js';
+import { mhpApplicationLeadSettings, MhpApplicationLeadService } from './application-leads-service.js';
 import { createInboxCrmRunner, loadInboxCrmConfig } from '../integrations/group-hq-crm/inbox.js';
 import { createMhpOwnerEmailService, mhpOwnerEmailContentRunner, mhpOwnerEmailTestConfig, type MhpOwnerEmailService } from './owner-email-service.js';
 import { PgMhpOwnerEmailDispatch } from './owner-email-dispatch.js';
@@ -57,6 +58,7 @@ export interface MhpRuntime {
   webinarLeads: MhpWebinarLeadService;
   /** Book sign-ups into Leads (automatic when the MHP lead owner is configured; owner catch-up otherwise). */
   bookLeads?: MhpBookLeadService;
+  applicationLeads?: MhpApplicationLeadService;
   ownerEmail?: MhpOwnerEmailService;
   ownerEmailDispatch?: PgMhpOwnerEmailDispatch;
   sequences?: MhpSequenceService;
@@ -207,6 +209,7 @@ export async function buildMhpRuntime(input: {
   const emailHealth = input.emailBounces ? new MhpEmailHealth({ bounces: input.emailBounces, growth }) : undefined;
   if (emailHealth) input.emailBounces!.setEffects(emailHealth.workspaceId, emailHealth.effects());
   const bookLeads = composeMhpBookLeads(env, commandPool, webPool, growth);
+  const applicationLeads = composeMhpApplicationLeads(env, commandPool, webPool);
   const rawVaultKey = env.INVESTOR_MAIL_ENCRYPTION_KEY?.trim();
   const vaultKey = rawVaultKey ? Buffer.from(rawVaultKey, 'base64') : undefined;
   if (vaultKey && (vaultKey.length !== 32 || vaultKey.toString('base64') !== rawVaultKey)) {
@@ -249,6 +252,7 @@ export async function buildMhpRuntime(input: {
       transactions, commands: new CrmCommandService({ transactionRunner: transactions }),
       campaign: webinar.campaign, cursorSecret: env.SESSION_SECRET?.trim() ?? '' }),
     ...(bookLeads ? { bookLeads } : {}),
+    ...(applicationLeads ? { applicationLeads } : {}),
     marketing,
     async readiness(): Promise<readonly string[]> {
       const blockers: string[] = [];
@@ -296,6 +300,26 @@ function composeMhpBookLeads(env: NodeJS.ProcessEnv, commandPool: Pool, webPool:
     return service;
   } catch {
     console.warn('mhp book leads: book sign-ups are saved but cannot be copied into Leads on this deployment (configuration incomplete).');
+    return undefined;
+  }
+}
+
+/**
+ * One Lane Mentoring applications into Leads, off unless MHP_APPLICATION_LEADS_SINCE is set (an ISO time): applications
+ * received from then on are copied as the MHP lead owner (the same owner as book sign-ups); older ones wait for a reviewed
+ * backfill, and MHP_APPLICATION_LEADS_SKIP (application IDs) holds back test records. An invalid setting leaves it off.
+ */
+function composeMhpApplicationLeads(env: NodeJS.ProcessEnv, commandPool: Pool, webPool: Pool): MhpApplicationLeadService | undefined {
+  try {
+    const settings = mhpApplicationLeadSettings(env);
+    if (!settings) return undefined;
+    const service = new MhpApplicationLeadService({ transactions: createInboxCrmRunner(commandPool), ownerUserId: mhpBookLeadOwner(env),
+      workspaceOwner: identity => readMhpWorkspaceOwner(webPool, identity), since: settings.since, skip: settings.skip });
+    void service.probe().then(mode => console.info(JSON.stringify({ event: 'mhp.application-leads.readiness', mode, since: settings.since, held: settings.skip.size })),
+      () => console.info(JSON.stringify({ event: 'mhp.application-leads.readiness', mode: 'unknown', since: settings.since, held: settings.skip.size })));
+    return service;
+  } catch (error) {
+    console.warn(`mhp application leads: applications are saved but not copied into Leads on this deployment (${error instanceof Error ? error.message.slice(0, 120) : 'configuration incomplete'}).`);
     return undefined;
   }
 }

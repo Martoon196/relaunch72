@@ -1,5 +1,6 @@
 import { bookInterestRegistrants } from './book-interest.js';
 import { isBookSignup, type MhpBookLeadService } from './book-leads-service.js';
+import type { MhpApplicationLeadService } from './application-leads-service.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { PostgresPortalDeps } from '../portal/router.js';
 import { portalCsrfToken, verifyPortalCsrf } from '../portal/session.js';
@@ -29,6 +30,8 @@ export interface MhpGrowthRouterDependencies {
   offers?: Pick<PgMhpCommerceService, 'billingEnabled' | 'privateOffers' | 'createPrivateOffer' | 'withdrawPrivateOffer'>;
   /** Book sign-ups into Leads: started after the sign-up is committed (never awaited), and the owner's catch-up and status. */
   bookLeads?: Pick<MhpBookLeadService, 'afterCapture' | 'statuses' | 'catchUp'>;
+  /** Applications into Leads: started after the application is saved (never awaited), and the owner's catch-up and status. */
+  applicationLeads?: Pick<MhpApplicationLeadService, 'afterApply' | 'statuses' | 'catchUp'>;
 }
 
 const SITE_ORIGINS = new Set([MHP_SITE_ORIGIN, 'https://www.martinhowardproperty.co.uk']);
@@ -173,7 +176,10 @@ export async function handleMhpGrowth(req: IncomingMessage, res: ServerResponse,
         const application = parseMhpApplication(fields);
         if (application !== 'honeypot') {
           if (!deps.growth.apply) throw new HttpError(503, 'Applications are temporarily unavailable.');
-          await deps.growth.apply(application, source);
+          const saved = await deps.growth.apply(application, source);
+          // The application is saved. Copying it into Leads is started here and never awaited: it cannot change this
+          // response or its timing, and a failure is recovered from the saved application (HQ › Applications).
+          try { deps.applicationLeads?.afterApply(application, saved, now); } catch { /* Logged and retried inside; the applicant is unaffected. */ }
         }
         redirect(res, `${MHP_SITE_ORIGIN}/webinar/application-received/`); return true;
       }
@@ -249,8 +255,12 @@ export async function handleMhpGrowth(req: IncomingMessage, res: ServerResponse,
       const applications = await deps.growth.listApplications(token);
       let offers: MhpPrivateOfferLink[] | null = null;
       if (deps.offers?.billingEnabled) offers = await deps.offers.privateOffers().catch(() => null);
+      // The recovery path: anything saved since the start but not in Leads yet is brought in now (bounded), then shown.
+      const leads = deps.applicationLeads
+        ? await deps.applicationLeads.catchUp(identity, applications).catch(() => null).then(() => deps.applicationLeads!.statuses(identity, applications)).catch(() => null)
+        : undefined;
       send(res, 200, hqApplicationsPage(applications, { csrf, billingEnabled: Boolean(deps.offers?.billingEnabled), offers,
-        created: url.searchParams.get('offer') ?? '', withdrawn: url.searchParams.get('withdrawn') === '1' })); return true;
+        created: url.searchParams.get('offer') ?? '', withdrawn: url.searchParams.get('withdrawn') === '1', ...(leads !== undefined ? { leads } : {}) })); return true;
     }
     if (path === '/hq/applications/offer' || path === '/hq/applications/withdraw') {
       if (method !== 'POST') throw new HttpError(405, 'Use the controls in HQ.');
