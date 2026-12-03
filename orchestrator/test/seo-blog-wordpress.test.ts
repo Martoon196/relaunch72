@@ -291,13 +291,17 @@ test('focus phrase on: other measured bases (wider phrase, observed) are sent to
   }
 });
 
-test('plugin 1.2.0 writes the focus fields with the keep-a-person\'s-edit rule (PHP, no WordPress install), and the version is bumped everywhere', async (t) => {
+test('the plugin preserves manual focus-field edits and declares the same version everywhere', async (t) => {
   const { execFileSync } = await import('node:child_process');
   const { readFileSync } = await import('node:fs');
   const root = new URL('../../wordpress-plugin/', import.meta.url);
   const main = readFileSync(new URL('relaunch72-publisher/relaunch72-publisher.php', root), 'utf8');
-  assert.match(main, /Version:\s+1\.2\.0/); assert.match(main, /R72PUB_VERSION', '1\.2\.0'/);
-  assert.match(readFileSync(new URL('relaunch72-publisher/readme.txt', root), 'utf8'), /Stable tag: 1\.2\.0[\s\S]*= 1\.2\.0 =/);
+  const version = /^ \* Version:[ \t]+(\d+\.\d+\.\d+)$/m.exec(main)?.[1];
+  assert.ok(version, 'the plugin header declares a version');
+  const readme = readFileSync(new URL('relaunch72-publisher/readme.txt', root), 'utf8');
+  assert.equal(/^define\( 'R72PUB_VERSION', '([^']+)' \);$/m.exec(main)?.[1], version, 'PHP version constant');
+  assert.equal(/^Stable tag: (\S+)$/m.exec(readme)?.[1], version, 'readme stable tag');
+  assert.equal(/^= (\d+\.\d+\.\d+) =$/m.exec(readme)?.[1], version, 'latest changelog entry');
   const seo = readFileSync(new URL('relaunch72-publisher/includes/class-r72pub-seo.php', root), 'utf8');
   assert.match(seo, /'_yoast_wpseo_focuskw'/); assert.match(seo, /'rank_math_focus_keyword'/);
   let php = true; try { execFileSync('php', ['-v'], { stdio: 'ignore' }); } catch { php = false; }
