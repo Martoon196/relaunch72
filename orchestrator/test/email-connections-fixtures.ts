@@ -16,7 +16,7 @@ export const PP_WS = 'd975ff66-336a-46c2-b36b-d7095a11af97';
 export const OWNER_SESSION = 'owner-session-token-0123456789abcdef';
 
 interface FakeServer { id: number; name: string; token: string; streams: { id: string; type: string; archived: boolean }[];
-  webhooks: { id: number; url: string; stream: string; username: string; password: string; status: 'verified' | 'unverified' }[] }
+  webhooks: { id: number; url: string; stream: string; username: string; password: string; status: 'verified' | 'unverified'; triggers?: string[] }[] }
 interface FakeDomain { id: number; name: string; returnPath: string; dkimVerified: boolean; returnPathVerified: boolean }
 export interface FakeCall { readonly method: string; readonly path: string; readonly header: string; readonly token: string; readonly body: unknown }
 
@@ -139,10 +139,13 @@ export class FakePostmark {
       if (!server.streams.some(s => s.id === stream)) return this.json(422, { ErrorCode: 1226, Message: 'no stream' });
       return this.json(200, { Webhooks: server.webhooks.filter(hook => hook.stream === stream).map(hook => ({ ID: hook.id, Url: hook.url, MessageStream: hook.stream,
         HttpAuth: { Username: hook.username, Password: hook.password }, ...(this.statusField === 'absent' ? {} : { Status: this.statusField === 'upper' ? hook.status.toUpperCase() : hook.status }),
-        Triggers: {} })) });
+        Triggers: Object.fromEntries(['Open', 'Click', 'Delivery', 'Bounce', 'SpamComplaint', 'SubscriptionChange']
+          .map(name => [name, { Enabled: (hook.triggers ?? []).includes(name) }])) })) });
     }
     if (method === 'POST' && path === '/webhooks') {
-      const hook = { id: this.nextId++, url: body!.Url, stream: body!.MessageStream, username: body!.HttpAuth.Username, password: body!.HttpAuth.Password, status: 'verified' as const };
+      const triggers = Object.entries((body!.Triggers ?? {}) as Record<string, { Enabled?: boolean }>).filter(([, t]) => t.Enabled === true).map(([name]) => name);
+      const hook = { id: this.nextId++, url: body!.Url, stream: body!.MessageStream, username: body!.HttpAuth.Username, password: body!.HttpAuth.Password,
+        status: 'verified' as 'verified' | 'unverified', triggers };
       if (!(await this.verify({ ...hook, serverId: server.id }))) return this.json(422, { Id: hook.id, Url: hook.url, Success: false, Results: this.results(false), ErrorCode: 1364, Message: '2/3 triggers verified successfully' });
       server.webhooks.push(hook);
       return this.json(200, { ID: hook.id, Url: hook.url, MessageStream: hook.stream, HttpAuth: { Username: hook.username, Password: hook.password } });

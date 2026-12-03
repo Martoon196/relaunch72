@@ -35,7 +35,7 @@ jobs:
         run: node --import tsx --test --test-name-pattern 'bundled migration discovery|0162' test/db/sql-contract.test.ts
       - name: Existing CRM neighbours and inbox command boundary
         working-directory: orchestrator
-        run: node --import tsx --test test/group-hq-inbox-crm.test.ts test/crm-pg.test.ts test/portal-crm-pg-service.test.ts test/group-hq-crm-read.test.ts test/mhp-wa-owner-one-to-one.test.ts test/group-hq-staff-crm.test.ts test/group-hq-staff-email.test.ts test/email-connections.test.ts test/email-bounces.test.ts test/email-bounces-webhook.test.ts
+        run: node --import tsx --test test/group-hq-inbox-crm.test.ts test/crm-pg.test.ts test/portal-crm-pg-service.test.ts test/group-hq-crm-read.test.ts test/mhp-wa-owner-one-to-one.test.ts test/group-hq-staff-crm.test.ts test/group-hq-staff-email.test.ts test/email-connections.test.ts test/email-bounces.test.ts test/email-bounces-webhook.test.ts test/email-go-live-webhook.test.ts test/email-connect-eligibility.test.ts test/email-connect-allowlist.test.ts
       - name: WhatsApp transports and database compatibility
         working-directory: orchestrator
         run: node --import tsx --test test/meta-whatsapp-live-foundation.test.ts test/meta-whatsapp-live-worker.test.ts test/db/runtime-readiness.test.ts test/db/mhp-event-whatsapp-legacy-compat.test.ts test/db/meta-whatsapp-live-sql-contract.test.ts

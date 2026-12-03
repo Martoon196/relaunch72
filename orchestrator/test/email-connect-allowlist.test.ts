@@ -154,7 +154,7 @@ async function ppRun(eligibility: EmailConnectEligibility) {
   await sources.refresh();
   const source = bounces.dynamicSourceKeys().map(key => key);
   return { pages, calls: postmark.calls.map(c => ({ method: c.method, path: c.path, body: c.body })), servers: postmark.servers.map(s => s.name),
-    webhooks: postmark.servers.flatMap(s => s.webhooks.map(w => [w.url, w.username])), domains: postmark.domains.map(d => [d.name, d.returnPath]), source,
+    webhooks: postmark.servers.flatMap(s => s.webhooks.map(w => [w.url, w.username, w.stream])), domains: postmark.domains.map(d => [d.name, d.returnPath]), source,
     home: emailConnectionBusinessAllowed({ emailConnections: service } as never, PP), events: store.events };
 }
 
@@ -166,7 +166,9 @@ test('differential: Property Predator\'s pages, Postmark calls and bounce source
   assert.ok(runs[0]!.calls.length > 5, 'the run really talked to (fake) Postmark');
   // The stage-1 golden literals (printed against ca0c217).
   assert.deepEqual(runs[0]!.servers, ['Relaunch72 - Property Predator - d975ff66336a46c2b36bd7095a11af97']);
-  assert.deepEqual(runs[0]!.webhooks, [['https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97', 'conn-d975ff66336a46c2b36bd7095a11af97']]);
+  // The Broadcast webhook as at stage 1, and (0162) the outbound one at the same address for staff email.
+  assert.deepEqual(runs[0]!.webhooks, [['https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97', 'conn-d975ff66336a46c2b36bd7095a11af97', 'broadcast'],
+    ['https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97', 'conn-d975ff66336a46c2b36bd7095a11af97', 'outbound']]);
   assert.deepEqual(runs[0]!.domains, [['propertypredator-test.co.uk', 'pm-b5c317a5b3.propertypredator-test.co.uk']]);
   assert.deepEqual(runs[0]!.source, ['conn-d975ff66336a46c2b36bd7095a11af97']);
   assert.equal(runs[0]!.home, true);

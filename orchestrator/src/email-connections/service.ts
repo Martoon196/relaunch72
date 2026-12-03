@@ -15,6 +15,10 @@
  *               <portal origin>/api/provider-webhooks/postmark/<source key>, Basic user = source key. One already there
  *               for our address, with our secret and verified by Postmark, is adopted; any other at our address is
  *               replaced.
+ *   4b. outbound the same address, Basic user and secret on the transactional "outbound" stream, for Bounce and
+ *               SpamComplaint only (one-to-one staff email, migration 0162). Found by address first: one with our user,
+ *               secret and both triggers is kept, any other at our address is deleted, and one is created only when none
+ *               fits; then it is verified at Postmark (confirmBounceWebhook). The Broadcast webhook is never touched here.
  *   5. domain   see DOMAIN ADOPTION below.
  * Then the connection waits for the two DNS records ('dns_pending'). "Check" asks Postmark to verify both and stores
  * Postmark's answer; our own DNS look-ups only choose the clearest message.
@@ -44,14 +48,19 @@ import { emailConnectNotAllowedMessage, type EmailConnectEligibility } from './e
 import { connectionBounceSource } from './bounce-sources.js';
 import { freeMailboxDomain, lookUpCname, lookUpDnsHost, lookUpTxt, parseEmailAddress, publicSuffixOnly, reservedDomain, senderName, systemDnsResolver,
   type DnsHost, type DnsResolver, type DnsSeen } from './domains.js';
-import { createPostmarkAccountApi, POSTMARK_CODES, PostmarkAccountError, type PostmarkAccountApi, type PostmarkDomain, type PostmarkServerApi } from './postmark-account-api.js';
+import { createPostmarkAccountApi, POSTMARK_CODES, PostmarkAccountError, type PostmarkAccountApi, type PostmarkDomain, type PostmarkServerApi,
+  type PostmarkWebhook } from './postmark-account-api.js';
 import { EmailConnectionAbsentError, EmailConnectionForbiddenError, EmailConnectionNotAllowedError, type DomainOrigin, type EmailConnectionDns, type EmailConnectionState, type EmailConnectionStep,
   type EmailConnectionStore, type RunLock, type StepOutcome } from './store.js';
 import { EMAIL_TERMS_VERSION } from './terms.js';
 import type { EmailBounceSource } from '../email-bounces/index.js';
-import { confirmBounceWebhook, sameWebhookAddress, webhookCheckLine } from './webhook-check.js';
+import { confirmBounceWebhook, sameWebhookAddress, webhookCheckLine, type WebhookCheck } from './webhook-check.js';
 
 export const BROADCAST_STREAM = 'broadcast';
+/** Postmark's default transactional stream: one-to-one staff email (Group HQ, 0161/0162) is sent on it. */
+export const OUTBOUND_STREAM = 'outbound';
+/** What the outbound webhook reports: bounces and spam complaints, nothing else. */
+export const OUTBOUND_WEBHOOK_TRIGGERS = Object.freeze(['Bounce', 'SpamComplaint'] as const);
 const LOCK_WAIT_MS = 20_000;
 
 /** Every sentence the owner can see from this service. Plain English; never a provider message, an id or a setting name. */
@@ -146,6 +155,13 @@ const missing = (error: unknown) => error instanceof PostmarkAccountError && (er
 class StepFailure extends Error {
   /** permanent: pressing Continue will not help; the owner is told it is logged only when the event was written. */
   constructor(readonly outcome: StepOutcome, readonly ownerMessage: string, readonly status = 409, readonly permanent = false) { super(outcome); }
+}
+
+/** An outbound webhook that could not be confirmed: Postmark could not reach us (Continue in a minute), or it was busy. */
+function outboundFailure(check: WebhookCheck): StepFailure {
+  return check.reason === 'verify_failed' || check.reason === 'verify_unrecognised' || check.reason === 'not_listed' || check.reason === 'other_address'
+    ? new StepFailure('webhook_unreachable', EMAIL_CONNECTION_MESSAGES.webhookUnreachable)
+    : new StepFailure('failed', EMAIL_CONNECTION_MESSAGES.busy, 503);
 }
 
 /** What a Postmark failure means for the owner, and the code recorded for the step. Permanent ones never say "Continue". */
@@ -442,6 +458,11 @@ export class EmailConnectionService {
       if (!webhook) { webhook = await serverApi.createWebhook({ url, stream: BROADCAST_STREAM, username: business.sourceKey, password: secret }); webhookOutcome = 'created'; }
       await store.record(token, ws, 'webhook', webhookOutcome, { webhookId: webhook.id });
 
+      // 4b. Outbound (staff email) webhook, under the same step: provisioned and verified, or the run stops here.
+      if (lock.lost()) throw new StepFailure('failed', EMAIL_CONNECTION_MESSAGES.interrupted);
+      const outbound = await this.outboundWebhook(ws, serverToken, url, business.sourceKey, secret);
+      if (!outbound.check.confirmed) throw outboundFailure(outbound.check);
+
       // 5. Domain (see DOMAIN ADOPTION above). The account is listed BEFORE any intent is written; a failed list is
       // recorded under this step.
       step = 'domain';
@@ -514,6 +535,38 @@ export class EmailConnectionService {
       const message = failure.permanent ? failure.ownerMessage + (recorded ? EMAIL_CONNECTION_MESSAGES.logged : EMAIL_CONNECTION_MESSAGES.tryLater) : failure.ownerMessage;
       throw new EmailConnectionError(failure.status, message, failure.outcome);
     }
+  }
+
+  /**
+   * The outbound-stream webhook (step 4b): Bounce and SpamComplaint for one-to-one staff email, at the same address with
+   * the same Basic user and secret as the Broadcast one. Postmark is listed first, so a repeated Connect, Continue or
+   * Repair never adds a second webhook: one of ours that fits (user, secret, both triggers) is kept; every other webhook
+   * at our address on that stream (a duplicate, an old secret, other triggers) is deleted; one is created only when
+   * none fits. The kept or new webhook is then verified by confirmBounceWebhook (one verify call if Postmark does not
+   * already show it verified). Webhooks at other addresses, and every Broadcast webhook, are left alone.
+   * One 'email.connections.outbound_webhook' line: the outcome, how many were removed and the check (no URL or secret).
+   */
+  private async outboundWebhook(ws: string, serverToken: string, url: string, sourceKey: string, secret: string):
+    Promise<{ outcome: 'adopted' | 'created'; webhookId: number; removed: number; check: WebhookCheck }> {
+    const api = this.serverApi(serverToken);
+    const ours = (await api.listWebhooks(OUTBOUND_STREAM)).filter(hook => sameWebhookAddress(hook.url, url));
+    const fits = (hook: PostmarkWebhook) => hook.username === sourceKey && hook.password === secret
+      && OUTBOUND_WEBHOOK_TRIGGERS.every(trigger => hook.triggers?.includes(trigger));
+    let kept: PostmarkWebhook | null = ours.find(fits) ?? null, removed = 0;
+    for (const stale of ours) {
+      if (stale === kept) continue;
+      await api.deleteWebhook(stale.id).catch(error => { if (!missing(error)) throw error; });
+      removed += 1;
+    }
+    let outcome: 'adopted' | 'created' = 'adopted';
+    if (!kept) {
+      kept = await api.createWebhook({ url, stream: OUTBOUND_STREAM, username: sourceKey, password: secret, triggers: OUTBOUND_WEBHOOK_TRIGGERS });
+      outcome = 'created';
+    }
+    const check = await confirmBounceWebhook({ webhookId: kept.id, stream: OUTBOUND_STREAM, expectedUrl: url, token: async () => serverToken, api: this.serverApi });
+    const line = JSON.parse(webhookCheckLine('email.connections.outbound_webhook', ws, check)) as Record<string, unknown>;
+    this.log(JSON.stringify({ ...line, outcome, removed }));
+    return { outcome, webhookId: kept.id, removed, check };
   }
 
   /** A connected (or waiting) business whose saved server token or webhook secret cannot be opened with today's key. */
@@ -611,6 +664,24 @@ export class EmailConnectionService {
       if (listed && sameWebhookAddress(listed.url, url)) {
         const check = await confirmBounceWebhook({ webhookId: state.webhookId, stream, expectedUrl: url, token: async () => serverToken, api: this.serverApi });
         this.log(webhookCheckLine('email.connections.bounce_repair', ws, check));
+        if (check.confirmed) {
+          // The Broadcast webhook is working and is left exactly as it is; the outbound one is provisioned and verified.
+          const secret = config.vault.open(ws, 'webhook_secret', sealed.webhookSecret!);
+          let outbound;
+          try { outbound = await this.outboundWebhook(ws, serverToken, url, business.sourceKey, secret); }
+          catch (error) {
+            line({ outcome: 'not_repaired', reason: 'outbound_failed', ...failure(error) });
+            if (error instanceof PostmarkAccountError && error.errorCode === POSTMARK_CODES.webhookVerificationFailed) {
+              return { ok: false, message: EMAIL_CONNECTION_MESSAGES.bounceStillFailing, bounceRepair: true };
+            }
+            throw new EmailConnectionError(503, EMAIL_CONNECTION_MESSAGES.busy, 'busy');
+          }
+          if (!outbound.check.confirmed) {
+            if (outbound.check.reason === 'verify_failed') return { ok: false, message: EMAIL_CONNECTION_MESSAGES.bounceStillFailing, bounceRepair: true };
+            if (outbound.check.reason === 'verify_unrecognised') return { ok: false, message: EMAIL_CONNECTION_MESSAGES.bounceUnclear, bounceRepair: true };
+            throw new EmailConnectionError(503, EMAIL_CONNECTION_MESSAGES.busy, 'busy');
+          }
+        }
         // Each message names a button the page shows in that state: Go live once connected, Check while waiting for it.
         if (check.confirmed) return { ok: true, message: state.status === 'dns_pending' ? EMAIL_CONNECTION_MESSAGES.bounceWorkingCheck
           : check.reason === 'listed_verified' ? EMAIL_CONNECTION_MESSAGES.bounceWorking : EMAIL_CONNECTION_MESSAGES.bounceRepaired };
@@ -707,6 +778,12 @@ export class EmailConnectionService {
           if (sealed.serverToken) { try { token = config.vault.open(business.workspaceId, 'server_token', sealed.serverToken); } catch { token = null; } }
           if (!token && state.serverId) token = (await this.account!.getServer(state.serverId).catch(error => { if (missing(error)) return null; throw error; }))?.serverToken ?? null;
           if (token) await this.serverApi(token).deleteWebhook(state.webhookId).catch(error => { if (!missing(error)) throw error; });
+          // The outbound (staff email) webhook at our address goes too; webhooks at any other address are left alone.
+          if (token) {
+            const url = connectionWebhookUrl(config.webhookOrigin, business);
+            for (const hook of (await this.serverApi(token).listWebhooks(OUTBOUND_STREAM)).filter(item => sameWebhookAddress(item.url, url)))
+              await this.serverApi(token).deleteWebhook(hook.id).catch(error => { if (!missing(error)) throw error; });
+          }
         }
         await this.releaseUnverifiedDomain(identity, business, state);
         await this.input.store.disconnect(identity.sessionToken, business.workspaceId);

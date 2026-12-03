@@ -104,6 +104,28 @@ A staff email's bounce reaches the existing Postmark webhook:
 `POST /api/provider-webhooks/postmark/conn-<workspace hex>`, Basic auth with
 the connection's source key and webhook secret.
 
+**Provisioning.** "Connect email" (and Continue) now makes two webhooks at
+that address, with the same Basic user and sealed secret:
+
+- the Broadcast one, exactly as before (Bounce, SpamComplaint,
+  SubscriptionChange; its id is the one saved on the connection);
+- an `outbound` stream one with Bounce and SpamComplaint only.
+
+The outbound one is found before it is made:
+
+- one of ours with the right user, secret and both triggers is kept;
+- any other webhook at our address on that stream (a duplicate, an old secret,
+  other triggers) is deleted;
+- it is created only when none fits;
+- it is then verified at Postmark (one verify call if Postmark does not show it
+  verified).
+
+If Postmark cannot reach us, Connect stops at the webhook step and Continue
+finishes it. "Repair bounce reporting" does the same for the outbound webhook
+once the Broadcast one is confirmed, so pressing it again never adds a second
+webhook. Disconnect deletes both of ours. Webhooks at any other address, and
+the Broadcast webhook, are never touched by the outbound step.
+
 - Only an authenticated connection source is used, and only its own Postmark
   server (another ServerID is answered 200 `ignored`).
 - An `outbound` stream event without `ghq_message_id` metadata is ignored.
@@ -177,12 +199,12 @@ could not be checked from this change. In order:
      `/team/senders`;
    - bind it to "KPUK email connection";
    - check that `staffEmailStatus` shows it on the connection's domain.
-5. **Postmark `outbound` webhook (not automated yet).** "Connect email"
-   creates the bounce webhook on the Broadcast stream only. The KPUK server
-   also needs one on the `outbound` stream: the same URL and Basic
-   credentials, with Bounce and SpamComplaint on. The webhook secret is sealed
-   and nobody can read it, so this needs a code change (Connect/Repair also
-   creating it) or a secret rotation; it cannot be set by hand.
+5. **Postmark `outbound` webhook.** Connecting KPUK makes it (see
+   "Provisioning" above). Confirm that the connection log shows
+   `email.connections.outbound_webhook` with `confirmed: true`. A business
+   connected before this change gets it only through "Repair bounce
+   reporting", and that button appears only after Go live could not confirm
+   the Broadcast webhook.
 6. **Deployment:**
    - apply 0162 first (a 0161 build stays ready on it), then deploy the build
      that contains 0162;

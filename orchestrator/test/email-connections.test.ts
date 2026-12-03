@@ -14,9 +14,10 @@ import { createPostmarkBounceWebhook, EmailBounceService, loadEmailBounceConfig,
 import {
   connectionServerName, createPostmarkAccountApi, createPostmarkServerApi, dnsHostFromNameServers, EMAIL_CONNECT_BUSINESSES, EMAIL_CONNECTION_MESSAGES, EMAIL_TERMS,
   EMAIL_TERMS_VERSION, EmailConnectionBounceSources, EmailConnectionError, EmailConnectionService, EmailConnectionVault, emailConnectionKey, freeMailboxDomain,
-  loadEmailConnectConfig, lookUpCname, lookUpTxt, parseEmailAddress, PostmarkAccountError, publicSuffixOnly, reservedDomain, senderName, shortHost,
+  loadEmailConnectConfig, lookUpCname, lookUpTxt, OUTBOUND_STREAM, parseEmailAddress, PostmarkAccountError, publicSuffixOnly, reservedDomain, senderName, shortHost,
 } from '../src/email-connections/index.js';
 import { ACCOUNT_TOKEN, FakePostmark, fakeResolver, MemoryEmailConnectionStore, OWNER_SESSION, PP_WS } from './email-connections-fixtures.js';
+import { STAFF_EMAIL_STREAM } from '../src/integrations/group-hq-crm/staff-email.js';
 
 const KEY = Buffer.alloc(32, 7).toString('base64');
 const SECRET = 'whsec-synthetic-0123456789-abcdefghijklmnop';
@@ -224,7 +225,8 @@ function harness(options: { resolver?: ReturnType<typeof fakeResolver>; configur
 const counts = (postmark: FakePostmark) => ({
   servers: postmark.servers.length,
   streams: postmark.servers.reduce((n, s) => n + s.streams.filter(st => st.id === 'broadcast').length, 0),
-  webhooks: postmark.servers.reduce((n, s) => n + s.webhooks.length, 0),
+  // The Broadcast webhook only; the outbound (staff email) one is asserted on its own.
+  webhooks: postmark.servers.reduce((n, s) => n + s.webhooks.filter(w => w.stream === 'broadcast').length, 0),
   domains: postmark.domains.length,
 });
 
@@ -236,7 +238,7 @@ test('Connect creates the server, the Broadcast stream, the webhook (secret save
   const server = h.postmark.servers[0]!;
   assert.equal(server.name, connectionServerName(EMAIL_CONNECT_BUSINESSES[0]!));
   assert.equal(server.name, 'Relaunch72 - Property Predator - d975ff66336a46c2b36bd7095a11af97', 'ASCII only, the full workspace id');
-  assert.deepEqual(server.webhooks.map(w => [w.url, w.stream, w.username]), [[`${ORIGIN}/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97`, 'broadcast', 'conn-d975ff66336a46c2b36bd7095a11af97']]);
+  assert.deepEqual(server.webhooks.filter(w => w.stream === 'broadcast').map(w => [w.url, w.stream, w.username]), [[`${ORIGIN}/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97`, 'broadcast', 'conn-d975ff66336a46c2b36bd7095a11af97']]);
   assert.equal(h.postmark.domains[0]!.name, DOMAIN);
   // Created with this business's proof as its Return-Path, and the CNAME shown to the owner uses it.
   const proof = `${h.config.vault!.returnPathLabel(PP_WS, DOMAIN)}.${DOMAIN}`;
@@ -303,9 +305,10 @@ test('webhook creation order: the secret is saved, and readable by every instanc
     return thisInstance(hook);
   };
   assert.equal((await h.service.connect(owner, FORM)).ok, true);
-  assert.deepEqual(timeline, ['saved:server_token', 'saved:webhook_secret', 'postmark_tests_webhook'], 'token and secret saved before the create call');
-  assert.deepEqual(answers, [200, 200, 200, 200, 200, 200], 'every sample answered 200 by the other instance too');
-  assert.equal(h.postmark.servers[0]!.webhooks.length, 1);
+  // Postmark tests each new webhook during its create: the Broadcast one, then the outbound (staff email) one.
+  assert.deepEqual(timeline, ['saved:server_token', 'saved:webhook_secret', 'postmark_tests_webhook', 'postmark_tests_webhook'], 'token and secret saved before the create calls');
+  assert.deepEqual(answers, Array(12).fill(200), 'every sample answered 200 by the other instance too');
+  assert.equal(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').length, 1);
   assert.equal(other.registry.snapshot(PP_WS).blocked.length, 0, 'the samples recorded nothing');
   assert.deepEqual(h.effects, []);
 });
@@ -315,7 +318,7 @@ test('a webhook Postmark could not verify on create is its own step failure, log
   h.postmark.verify = async () => false;
   await assert.rejects(h.service.connect(owner, FORM), (e: unknown) => e instanceof EmailConnectionError && e.code === 'webhook_unreachable'
     && e.message === 'The email service couldn\'t reach our bounce address while setting up. Press Continue in a minute.');
-  assert.equal(h.postmark.servers[0]!.webhooks.length, 0, 'Postmark saved nothing');
+  assert.equal(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').length, 0, 'Postmark saved nothing');
   assert.equal(h.store.row!.status, 'needs_attention');
   assert.ok(h.store.events.some(e => e.step === 'webhook' && e.outcome === 'webhook_unreachable'));
   const line = h.lines.map(l => JSON.parse(l) as Record<string, unknown>).find(l => l.event === 'email.connections.webhook_verification_failed')!;
@@ -325,7 +328,7 @@ test('a webhook Postmark could not verify on create is its own step failure, log
   assert.equal(h.lines.join('\n').includes(SECRET), false);
   h.postmark.verify = async () => true;
   assert.equal((await h.service.continue(owner)).ok, true);
-  assert.equal(h.postmark.servers[0]!.webhooks.length, 1);
+  assert.equal(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').length, 1);
 });
 
 test('a failure after EVERY step leaves the connection to Continue, and Continue adopts everything without creating anything twice', async () => {
@@ -614,14 +617,14 @@ test('S2: a lost or changed EMAIL_CONNECTION_KEY is recoverable without SQL', as
   h.store.row!.status = 'needs_attention';
   h.postmark.verify = async () => true; // the new webhook is checked against the other instance's handler here
   assert.equal((await service.continue(owner)).ok, true);
-  assert.deepEqual(h.postmark.servers[0]!.webhooks.map(w => w.password), ['whsec-new-secret-after-rotation-0123456789']);
+  assert.deepEqual(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').map(w => w.password), ['whsec-new-secret-after-rotation-0123456789']);
   assert.deepEqual(bounces.dynamicSourceKeys(), ['conn-d975ff66336a46c2b36bd7095a11af97']);
   await sources.refresh();
   assert.equal(sources.unavailable('conn-d975ff66336a46c2b36bd7095a11af97'), false);
   // Disconnect with a server token that cannot be opened: read again from the account, the webhook still deleted.
   h.store.row!.sealedServerToken = h.config.vault!.seal(PP_WS, 'server_token', 'srv-under-old-key-0123456789');
   await service.disconnect(owner);
-  assert.equal(h.postmark.servers[0]!.webhooks.length, 0);
+  assert.equal(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').length, 0);
 });
 
 test('B2: PP\'s env-configured bounce source keeps answering and being swept through Connect, Continue, Check and Disconnect', async () => {
@@ -693,11 +696,11 @@ test('a webhook Postmark marks unverified is replaced, not adopted; a refresh th
   const h = harness();
   h.postmark.failOn(c => c.method === 'POST' && c.path === '/domains', 503);
   await assert.rejects(h.service.connect(owner, FORM));
-  const hook = h.postmark.servers[0]!.webhooks[0]!;
+  const hook = h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast')[0]!;
   hook.status = 'unverified';
   await h.service.continue(owner);
-  assert.equal(h.postmark.servers[0]!.webhooks.length, 1);
-  assert.notEqual(h.postmark.servers[0]!.webhooks[0]!.id, hook.id, 'replaced');
+  assert.equal(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').length, 1);
+  assert.notEqual(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast')[0]!.id, hook.id, 'replaced');
   // Race: a refresh reads the store before the secret is saved, apply() happens, then the read finishes.
   const g = harness();
   let release!: () => void;
@@ -973,7 +976,7 @@ test('F5: a connected business whose secrets no longer open is repaired by Check
   assert.ok(view.offered && view.repair === true, 'the page offers Repair');
   const domainId = h.postmark.domains[0]!.id;
   assert.equal((await service.check(owner)).message, 'Both found. Your email is connected.');
-  assert.deepEqual(h.postmark.servers[0]!.webhooks.map(w => w.password), ['whsec-repaired-secret-0123456789-abcdef'], 'one webhook at our address, with the new secret');
+  assert.deepEqual(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').map(w => w.password), ['whsec-repaired-secret-0123456789-abcdef'], 'one webhook at our address, with the new secret');
   const state = await h.store.state(OWNER_SESSION, PP_WS);
   assert.deepEqual([state.status, state.domainId], ['verified', domainId], 'the same domain, verified again from Postmark\'s flags');
   assert.equal(h.postmark.domains.length, 1, 'nothing else was deleted or created');
@@ -984,7 +987,7 @@ test('F5: a connected business whose secrets no longer open is repaired by Check
   const s2 = new EmailConnectionService({ eligibility: staticEligibility, config: r2, store: h.store, account: createPostmarkAccountApi({ accountToken: ACCOUNT_TOKEN, fetch: h.postmark.fetch }),
     resolver: fakeResolver(), secret: () => 'whsec-second-repair-0123456789-abcdefgh', lockWaitMs: 2000 });
   assert.equal((await s2.continue(owner)).message, 'Your email connection was repaired. Press Check to confirm your records.');
-  assert.equal(h.postmark.servers[0]!.webhooks.length, 1);
+  assert.equal(h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast').length, 1);
 });
 
 test('F7/F8: the domain list pages by rows received and refuses an incomplete list; a failed list is recorded under the domain step', async () => {
@@ -1020,4 +1023,122 @@ test('F7/F8: the domain list pages by rows received and refuses an incomplete li
     resolver: fakeResolver(), bounces: g.sources, secret: () => SECRET, lockWaitMs: 2000 });
   await assert.rejects(service.connect(owner, FORM), (e: unknown) => e instanceof EmailConnectionError && e.message.startsWith(EMAIL_CONNECTION_MESSAGES.needsHand));
   assert.equal((await g.store.state(OWNER_SESSION, PP_WS)).domainId, null);
+});
+
+// ---------- Outbound (staff email) webhook, 0162 ----------
+
+const outboundOf = (postmark: FakePostmark) => postmark.servers[0]!.webhooks.filter(w => w.stream === 'outbound');
+const broadcastOf = (postmark: FakePostmark) => postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast');
+const HOOK = `${ORIGIN}${KEYPATH}`;
+
+test('Connect provisions and verifies the outbound webhook (Bounce and SpamComplaint) beside the Broadcast one, which is unchanged', async () => {
+  assert.equal(OUTBOUND_STREAM, STAFF_EMAIL_STREAM, 'the stream staff email is sent on');
+  const h = harness();
+  assert.equal((await h.service.connect(owner, FORM)).ok, true);
+  const [outbound] = outboundOf(h.postmark), [broadcast] = broadcastOf(h.postmark);
+  assert.equal(outboundOf(h.postmark).length, 1);
+  assert.deepEqual([outbound!.url, outbound!.username, outbound!.password, outbound!.status, [...outbound!.triggers!].sort()],
+    [HOOK, EMAIL_CONNECT_BUSINESSES[0]!.sourceKey, SECRET, 'verified', ['Bounce', 'SpamComplaint']]);
+  // The Broadcast webhook is exactly as before: the one saved on the row, with subscription changes too.
+  assert.equal((await h.store.state(OWNER_SESSION, PP_WS)).webhookId, broadcast!.id);
+  assert.deepEqual([...broadcast!.triggers!].sort(), ['Bounce', 'SpamComplaint', 'SubscriptionChange']);
+  const line = h.lines.map(l => JSON.parse(l) as Record<string, unknown>).find(l => l.event === 'email.connections.outbound_webhook')!;
+  assert.deepEqual([line.outcome, line.removed, line.confirmed, line.reason], ['created', 0, true, 'listed_verified']);
+  assert.equal(h.lines.join('\n').includes(SECRET) || h.lines.join('\n').includes(HOOK), false, 'no secret or address logged');
+  // A second Connect press and Continue adopt it: no second webhook, no create.
+  const creates = h.postmark.count('POST', /^\/webhooks$/u);
+  await h.service.continue(owner);
+  assert.equal(h.postmark.count('POST', /^\/webhooks$/u), creates);
+  assert.deepEqual(outboundOf(h.postmark).map(w => w.id), [outbound!.id]);
+});
+
+test('an outbound webhook Postmark cannot verify stops Connect at the webhook step; Continue provisions it once, keeping the Broadcast one', async () => {
+  const h = harness();
+  const verify = h.postmark.verify;
+  h.postmark.verify = async hook => hook.stream === 'outbound' ? false : verify(hook);
+  await assert.rejects(h.service.connect(owner, FORM), (e: unknown) => e instanceof EmailConnectionError && e.code === 'webhook_unreachable');
+  assert.equal(h.store.row!.status, 'needs_attention');
+  assert.ok(h.store.events.some(e => e.step === 'webhook' && e.outcome === 'webhook_unreachable'));
+  const broadcastId = broadcastOf(h.postmark)[0]!.id;
+  assert.equal(outboundOf(h.postmark).length, 0, 'Postmark saved nothing');
+  h.postmark.verify = verify;
+  assert.equal((await h.service.continue(owner)).ok, true);
+  assert.deepEqual(broadcastOf(h.postmark).map(w => w.id), [broadcastId], 'the Broadcast webhook adopted, not remade');
+  assert.equal(outboundOf(h.postmark).length, 1);
+});
+
+test('repeated Repair bounce reporting never adds a second outbound webhook: duplicates and stale ones at our address go, others stay, Broadcast untouched', async () => {
+  const h = harness();
+  await h.service.connect(owner, FORM);
+  const server = h.postmark.servers[0]!, broadcastId = broadcastOf(h.postmark)[0]!.id, outboundId = outboundOf(h.postmark)[0]!.id;
+  const writes = () => h.postmark.calls.filter(c => c.method !== 'GET' && c.path.startsWith('/webhooks')).length;
+  // Three presses in a row: each confirms both webhooks; nothing is created, edited or deleted.
+  const before = writes();
+  for (let i = 0; i < 3; i++) assert.deepEqual(await h.service.repairBounceReporting(owner), { ok: true, message: EMAIL_CONNECTION_MESSAGES.bounceWorkingCheck });
+  assert.equal(writes(), before);
+  assert.deepEqual([broadcastOf(h.postmark).map(w => w.id), outboundOf(h.postmark).map(w => w.id)], [[broadcastId], [outboundId]]);
+
+  // A duplicate (a create whose answer was lost), one with another secret, one without SpamComplaint, all at our address,
+  // and someone else's webhook at another address on the same stream.
+  const extra = (id: number, password: string, triggers: string[], url = HOOK) =>
+    server.webhooks.push({ id, url, stream: 'outbound', username: EMAIL_CONNECT_BUSINESSES[0]!.sourceKey, password, status: 'verified', triggers });
+  extra(9001, SECRET, ['Bounce', 'SpamComplaint']);
+  extra(9002, 'whsec-old-secret-0123456789-abcdefghijk', ['Bounce', 'SpamComplaint']);
+  extra(9003, SECRET, ['Bounce']);
+  extra(9004, 'someone-else-0123456789', ['Delivery'], 'https://elsewhere.example.test/hooks/postmark');
+  assert.equal((await h.service.repairBounceReporting(owner)).ok, true);
+  assert.deepEqual(outboundOf(h.postmark).map(w => w.id).sort(), [outboundId, 9004].sort(), 'one of ours at our address; the other address untouched');
+  assert.equal(h.postmark.count('POST', /^\/webhooks$/u), 2, 'still only Connect\'s two creates');
+  assert.deepEqual(broadcastOf(h.postmark).map(w => w.id), [broadcastId]);
+  assert.equal(h.lines.map(l => JSON.parse(l) as Record<string, unknown>).filter(l => l.event === 'email.connections.outbound_webhook').at(-1)!.removed, 3);
+
+  // Shown unverified: verified in place. Gone at Postmark: made again, once. A repeat press then changes nothing.
+  outboundOf(h.postmark).find(w => w.id === outboundId)!.status = 'unverified';
+  assert.equal((await h.service.repairBounceReporting(owner)).ok, true);
+  assert.equal(outboundOf(h.postmark).find(w => w.id === outboundId)!.status, 'verified');
+  assert.equal(h.postmark.count('POST', /^\/webhooks\/\d+\/verify$/u), 1);
+  server.webhooks.splice(server.webhooks.findIndex(w => w.id === outboundId), 1);
+  assert.equal((await h.service.repairBounceReporting(owner)).ok, true);
+  assert.equal((await h.service.repairBounceReporting(owner)).ok, true);
+  const ours = outboundOf(h.postmark).filter(w => w.url === HOOK);
+  assert.equal(ours.length, 1);
+  assert.equal(h.postmark.count('POST', /^\/webhooks$/u), 3, 'exactly one new create');
+  assert.deepEqual(broadcastOf(h.postmark).map(w => w.id), [broadcastId], 'the Broadcast webhook is never touched');
+
+  // Postmark cannot reach us for the outbound one: the owner is told, and the Repair button stays.
+  ours[0]!.status = 'unverified';
+  const verify = h.postmark.verify;
+  h.postmark.verify = async hook => hook.stream === 'outbound' ? false : verify(hook);
+  assert.deepEqual(await h.service.repairBounceReporting(owner), { ok: false, message: EMAIL_CONNECTION_MESSAGES.bounceStillFailing, bounceRepair: true });
+  assert.equal(outboundOf(h.postmark).filter(w => w.url === HOOK).length, 1);
+  h.postmark.verify = verify;
+
+  // Disconnect removes both of ours and leaves the other address alone.
+  await h.service.disconnect(owner);
+  assert.deepEqual(server.webhooks.map(w => w.id), [9004]);
+});
+
+test('a bounce posted with the outbound webhook\'s own credentials reaches staff email for this workspace only; anything else is refused or ignored', async () => {
+  const h = harness();
+  const records: { workspaceId: string; messageId: string; kind: string }[] = [];
+  h.bounces.setStaffBounces({ stream: STAFF_EMAIL_STREAM, record: async input => { records.push(input); return 'recorded'; } });
+  await h.service.connect(owner, FORM);
+  const hook = outboundOf(h.postmark)[0]!, server = h.postmark.servers[0]!;
+  const messageId = '00000000-0000-4000-8000-0000000000aa';
+  const bounce = (extra: Record<string, unknown> = {}) => ({ RecordType: 'Bounce', ID: 991, Type: 'HardBounce', TypeCode: 1, ServerID: server.id, MessageStream: 'outbound',
+    MessageID: 'pm-message-0001', Email: 'landlord@readers-test.co.uk', BouncedAt: '2026-12-03T09:00:00Z', Inactive: true, Metadata: { ghq_message_id: messageId }, ...extra });
+  const path = new URL(hook.url).pathname, auth = `${hook.username}:${hook.password}`;
+  // Postmark posts with exactly what it was given: our address, the source key and the sealed secret.
+  assert.deepEqual(JSON.parse((await h.post(bounce(), auth, path)).body), { received: true, outcome: 'hard_bounce', staff: 'recorded' });
+  assert.deepEqual(records.map(r => [r.workspaceId, r.messageId, r.kind]), [[PP_WS, messageId, 'hard_bounce']]);
+  assert.equal(h.bounces.registry.decide(PP_WS, 'landlord@readers-test.co.uk', 'marketing').blocked, false, 'staff email\'s bounce is not a marketing stop here');
+  // A wrong password, another business's key, another Postmark server, or no message id: nothing reaches staff email.
+  assert.equal((await h.post(bounce(), `${hook.username}:wrong-secret-wrong-secret-wrong-secret`, path)).status, 401);
+  assert.equal((await h.post(bounce(), `conn-00000000000040008000000000000bad:${SECRET}`, path)).status, 401);
+  assert.deepEqual(JSON.parse((await h.post(bounce({ ServerID: server.id + 1 }), auth, path)).body).outcome, 'ignored');
+  assert.deepEqual(JSON.parse((await h.post(bounce({ Metadata: {} }), auth, path)).body).outcome, 'ignored');
+  assert.equal(records.length, 1);
+  // Postmark's own set-up samples on the outbound stream (another ServerID) recorded nothing either.
+  for (const sample of h.samples('outbound')) assert.equal((await h.post(sample, auth, path)).status, 200);
+  assert.equal(records.length, 1);
 });

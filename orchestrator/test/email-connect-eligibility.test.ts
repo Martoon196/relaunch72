@@ -69,8 +69,10 @@ test('golden: the bounce source key and bounce webhook URL for Property Predator
   assert.equal(connectionSourceKey(PP), 'conn-d975ff66336a46c2b36bd7095a11af97');
   assert.equal(connectionWebhookUrl(ORIGIN, ppBusiness()),
     'https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97');
-  assert.deepEqual((await connectPp()).servers[0]!.webhooks.map(webhook => [webhook.url, webhook.username]),
-    [['https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97', 'conn-d975ff66336a46c2b36bd7095a11af97']]);
+  // The same address and key on both webhooks: Broadcast (as before) and, from 0162, outbound for staff email.
+  assert.deepEqual((await connectPp()).servers[0]!.webhooks.map(webhook => [webhook.url, webhook.username, webhook.stream]),
+    [['https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97', 'conn-d975ff66336a46c2b36bd7095a11af97', 'broadcast'],
+      ['https://growth.relaunch72-test.co.uk/api/provider-webhooks/postmark/conn-d975ff66336a46c2b36bd7095a11af97', 'conn-d975ff66336a46c2b36bd7095a11af97', 'outbound']]);
 });
 
 test('golden: the Return-Path proof for Property Predator is unchanged, and is the one Connect creates the domain with', async () => {
