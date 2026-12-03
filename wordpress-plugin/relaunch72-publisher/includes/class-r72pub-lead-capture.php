@@ -1,5 +1,5 @@
 <?php
-/** Opt-in Lead Capture for the selected Thrive API form. */
+/** Opt-in Lead Capture for the selected Thrive form. */
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -12,9 +12,12 @@ class R72Pub_Lead_Capture {
 	const CRON     = 'r72pub_deliver_leads';
 	const PATH     = '/api/integrations/wordpress/lead-intake/v1';
 	const ENDPOINT = 'https://hq.propertypredator.com' . self::PATH;
+	const WEBHOOK_NAMESPACE = 'r72pub/v1';
+	const WEBHOOK_ROUTE     = '/thrive-leads/';
 
 	public static function init() {
 		add_action( 'tcb_api_form_submit', array( __CLASS__, 'capture' ), 10, 1 );
+		add_action( 'rest_api_init', array( __CLASS__, 'register_webhook' ) );
 		add_action( 'wp_enqueue_scripts', array( __CLASS__, 'enqueue_phone_format' ) );
 		add_action( self::CRON, array( __CLASS__, 'deliver' ) );
 		add_filter( 'cron_schedules', array( __CLASS__, 'schedules' ) );
@@ -23,7 +26,7 @@ class R72Pub_Lead_Capture {
 
 	public static function settings() {
 		return wp_parse_args( get_option( self::OPTION, array() ), array(
-			'enabled' => false, 'form_path' => '', 'form_id' => '', 'email_path' => '',
+			'enabled' => false, 'mode' => 'api', 'form_path' => '', 'form_id' => '', 'email_path' => '',
 			'name_path' => '', 'phone_path' => '', 'pilot_email' => '', 'phone_format_element' => '',
 		) );
 	}
@@ -36,7 +39,7 @@ class R72Pub_Lead_Capture {
 
 	public static function enqueue_phone_format() {
 		$settings = self::settings();
-		if ( ! self::valid_phone_format( $settings['phone_format_element'], $settings['phone_path'] ) ) {
+		if ( 'webhook' === $settings['mode'] || ! self::valid_phone_format( $settings['phone_format_element'], $settings['phone_path'] ) ) {
 			return;
 		}
 		$handle = 'r72pub-thrive-phone-format';
@@ -91,8 +94,10 @@ class R72Pub_Lead_Capture {
 
 	/** Definition and queue preparation happen only on an explicit admin save. */
 	public static function save( array $settings, $secret ) {
+		$settings['mode'] = $settings['mode'] ?? 'api';
 		$phone_format_element = $settings['phone_format_element'] ?? '';
-		if ( ( '' !== $settings['form_id'] && ! preg_match( '/^[a-zA-Z0-9_-]{1,100}$/D', $settings['form_id'] ) )
+		if ( ! in_array( $settings['mode'], array( 'api', 'webhook' ), true )
+			|| ( '' !== $settings['form_id'] && ! preg_match( '/^[a-zA-Z0-9_-]{1,100}$/D', $settings['form_id'] ) )
 			|| ( '' !== $settings['pilot_email'] && ! is_email( $settings['pilot_email'] ) )
 			|| ( '' !== $phone_format_element && ! self::valid_phone_format( $phone_format_element, $settings['phone_path'] ) ) ) {
 			return false;
@@ -105,7 +110,8 @@ class R72Pub_Lead_Capture {
 		if ( '' !== $secret && ( ! function_exists( 'sodium_crypto_secretbox' ) || ! preg_match( '/^[\x21-\x7e]{32,256}$/D', $secret ) ) ) {
 			return false;
 		}
-		if ( $settings['enabled'] && ( '' === $settings['form_path'] || '' === $settings['form_id'] || '' === $settings['email_path']
+		$missing_api_mapping = 'api' === $settings['mode'] && ( '' === $settings['form_path'] || '' === $settings['email_path'] );
+		if ( $settings['enabled'] && ( $missing_api_mapping || '' === $settings['form_id']
 			|| ( '' === $secret && ! self::has_secret() ) || ! self::install() ) ) {
 			return false;
 		}
@@ -176,27 +182,86 @@ class R72Pub_Lead_Capture {
 		return trim( wp_check_invalid_utf8( substr( preg_replace( '/[\x00-\x1f\x7f]/', ' ', $value ), 0, $bytes ), true ) );
 	}
 
+	public static function webhook_url( $form_id ) {
+		return rest_url( self::WEBHOOK_NAMESPACE . self::WEBHOOK_ROUTE . $form_id );
+	}
+
+	/** Thrive gets a form-specific credential with no access to the Growth HQ signing key. */
+	public static function webhook_key( $form_id ) {
+		$secret = self::secret();
+		if ( '' === $secret || '' === $form_id ) {
+			return '';
+		}
+		return hash_hmac( 'sha256', 'r72pub:thrive-webhook:v1:' . R72Pub_Settings::site_id() . ':' . $form_id, $secret );
+	}
+
+	public static function register_webhook() {
+		register_rest_route( self::WEBHOOK_NAMESPACE, self::WEBHOOK_ROUTE . '(?P<form>[A-Za-z0-9_-]{1,100})', array(
+			'methods' => WP_REST_Server::CREATABLE,
+			'permission_callback' => array( __CLASS__, 'authenticate_webhook' ),
+			'callback' => array( __CLASS__, 'receive_webhook' ),
+		) );
+	}
+
+	public static function authenticate_webhook( WP_REST_Request $request ) {
+		$settings = self::settings();
+		if ( ! $settings['enabled'] || 'webhook' !== $settings['mode'] || ( $request->get_url_params()['form'] ?? '' ) !== $settings['form_id'] ) {
+			return new WP_Error( 'r72_lead_not_found', __( 'Lead capture is unavailable for this form.', 'relaunch72-publisher' ), array( 'status' => 404 ) );
+		}
+		$key = self::webhook_key( $settings['form_id'] );
+		if ( '' === $key || ! hash_equals( $key, (string) $request->get_header( 'x-r72-thrive-key' ) ) ) {
+			return new WP_Error( 'r72_lead_unauthorised', __( 'Webhook authentication failed.', 'relaunch72-publisher' ), array( 'status' => 401 ) );
+		}
+		return true;
+	}
+
+	public static function receive_webhook( WP_REST_Request $request ) {
+		if ( strlen( $request->get_body() ) > 8192 ) {
+			return new WP_Error( 'r72_lead_too_large', __( 'The form submission is too large.', 'relaunch72-publisher' ), array( 'status' => 413 ) );
+		}
+		$fields = $request->get_json_params();
+		$email = is_string( $fields['email'] ?? null ) ? strtolower( trim( $fields['email'] ) ) : '';
+		$settings = self::settings();
+		if ( ! self::accepts_email( $email, $settings ) ) {
+			return new WP_Error( 'r72_lead_email', __( 'This form needs an email address accepted by its current settings.', 'relaunch72-publisher' ), array( 'status' => 422 ) );
+		}
+		$name = is_string( $fields['name'] ?? null ) ? $fields['name'] : '';
+		$phone = is_string( $fields['phone'] ?? null ) ? $fields['phone'] : '';
+		if ( '1' !== get_option( self::SCHEMA ) || ! self::queue( $settings['form_id'], $email, $name, $phone ) ) {
+			return new WP_Error( 'r72_lead_queue_unavailable', __( 'We could not save the enquiry. Please try again.', 'relaunch72-publisher' ), array( 'status' => 503 ) );
+		}
+		return new WP_REST_Response( array( 'status' => 'queued' ), 200, array( 'Cache-Control' => 'no-store' ) );
+	}
+
+	private static function accepts_email( $email, array $settings ) {
+		return strlen( $email ) <= 320 && is_email( $email )
+			&& ( '' === $settings['pilot_email'] || $email === $settings['pilot_email'] );
+	}
+
 	public static function capture( $post ) {
 		$settings = self::settings();
-		if ( ! $settings['enabled'] || ! is_array( $post ) || '1' !== get_option( self::SCHEMA )
+		if ( ! $settings['enabled'] || 'api' !== $settings['mode'] || ! is_array( $post ) || '1' !== get_option( self::SCHEMA )
 			|| self::mapped_value( $post, $settings['form_path'] ) !== $settings['form_id'] || ! self::has_secret() ) {
 			return;
 		}
 		$email = strtolower( trim( self::mapped_value( $post, $settings['email_path'] ) ) );
-		if ( strlen( $email ) > 320 || ! is_email( $email ) || ( '' !== $settings['pilot_email'] && $email !== $settings['pilot_email'] ) ) {
+		if ( ! self::accepts_email( $email, $settings ) ) {
 			return;
 		}
-		$lead = array( 'email' => $email, 'name' => self::limit( self::mapped_value( $post, $settings['name_path'] ), 180 ),
-			'phone' => self::limit( self::mapped_value( $post, $settings['phone_path'] ), 80 ) );
+		self::queue( $settings['form_id'], $email, self::mapped_value( $post, $settings['name_path'] ), self::mapped_value( $post, $settings['phone_path'] ) );
+	}
+
+	private static function queue( $form_id, $email, $name, $phone ) {
+		$lead = array( 'email' => $email, 'name' => self::limit( $name, 180 ), 'phone' => self::limit( $phone, 80 ) );
 		$id   = wp_generate_uuid4();
 		$at   = time();
 		$site = R72Pub_Settings::site_id();
 		$body = wp_json_encode( array( 'eventId' => $id, 'type' => 'wordpress.lead.submitted', 'occurredAt' => gmdate( 'Y-m-d\TH:i:s.000\Z', $at ),
-			'siteId' => $site, 'formId' => $settings['form_id'], 'lead' => $lead ) );
+			'siteId' => $site, 'formId' => $form_id, 'lead' => $lead ) );
 		if ( false === $body ) {
-			return;
+			return false;
 		}
-		$dedupe = hash_hmac( 'sha256', wp_json_encode( array( $site, $settings['form_id'], $lead, intdiv( $at, 900 ) ) ), wp_salt( 'auth' ) );
+		$dedupe = hash_hmac( 'sha256', wp_json_encode( array( $site, $form_id, $lead, intdiv( $at, 900 ) ) ), wp_salt( 'auth' ) );
 		global $wpdb;
 		$table = self::table();
 		// The unique key serialises identical submissions in the same 15-minute window.
@@ -204,13 +269,14 @@ class R72Pub_Lead_Capture {
 		try {
 			$saved = $wpdb->query( $wpdb->prepare( "INSERT INTO {$table} (event_id,dedupe_key,form_id,email_hash,body,status,available_at)
 				VALUES (%s,%s,%s,%s,%s,'pending',%d) ON DUPLICATE KEY UPDATE event_id=event_id",
-				$id, $dedupe, $settings['form_id'], hash( 'sha256', $email ), $body, $at ) );
+				$id, $dedupe, $form_id, hash( 'sha256', $email ), $body, $at ) );
 		} finally {
 			$wpdb->suppress_errors( $previous );
 		}
 		if ( false === $saved ) {
 			set_transient( 'r72pub_lead_capture_save_failed', 1, DAY_IN_SECONDS );
 		}
+		return false !== $saved;
 	}
 
 	public static function deliver() {

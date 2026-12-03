@@ -28,7 +28,7 @@ class R72Pub_Admin {
 
 	public static function init() {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
-		foreach ( array( 'rotate', 'disconnect', 'pause', 'resume', 'save', 'lead_capture_save', 'lead_capture_retry', 'public_check', 'seo_preview', 'seo_apply', 'allow', 'detach' ) as $action ) {
+		foreach ( array( 'rotate', 'disconnect', 'pause', 'resume', 'save', 'lead_capture_save', 'lead_capture_retry', 'lead_capture_reveal', 'public_check', 'seo_preview', 'seo_apply', 'allow', 'detach' ) as $action ) {
 			add_action( 'admin_post_r72pub_' . $action, array( __CLASS__, 'handle_' . $action ) );
 		}
 		add_filter( 'plugin_action_links_' . plugin_basename( R72PUB_FILE ), array( __CLASS__, 'links' ) );
@@ -150,7 +150,7 @@ class R72Pub_Admin {
 
 	public static function handle_lead_capture_save() {
 		self::guard( 'lead_capture_save' );
-		$settings = array( 'enabled' => '1' === self::text( 'enabled' ) );
+		$settings = array( 'enabled' => '1' === self::text( 'enabled' ), 'mode' => self::text( 'mode', 'api' ) );
 		foreach ( array( 'form_path', 'form_id', 'email_path', 'name_path', 'phone_path', 'phone_format_element' ) as $key ) {
 			$settings[ $key ] = self::text( $key );
 		}
@@ -164,6 +164,12 @@ class R72Pub_Admin {
 		self::guard( 'lead_capture_retry' );
 		R72Pub_Lead_Capture::retry_review();
 		self::done( 'lead_capture', 'lead_capture_retried' );
+	}
+
+	public static function handle_lead_capture_reveal() {
+		self::guard( 'lead_capture_reveal' );
+		set_transient( 'r72pub_webhook_reveal_' . get_current_user_id(), '1', MINUTE_IN_SECONDS );
+		self::done( 'lead_capture', '' );
 	}
 
 	public static function handle_allow() {
@@ -375,13 +381,16 @@ class R72Pub_Admin {
 		$settings = R72Pub_Lead_Capture::settings();
 		$counts   = R72Pub_Lead_Capture::counts();
 		echo '<h2>' . esc_html__( 'Thrive Lead Capture', 'relaunch72-publisher' ) . '</h2>';
-		echo '<p>' . esc_html__( 'Copy one selected Thrive API form to Relaunch72 CRM. Keep the existing Thrive form and its Brevo connection in place.', 'relaunch72-publisher' ) . '</p>';
+		echo '<p>' . esc_html__( 'Send leads from one selected Thrive form to Relaunch72 CRM.', 'relaunch72-publisher' ) . '</p>';
 		echo '<p>' . esc_html__( 'Site ID', 'relaunch72-publisher' ) . ' <code>' . esc_html( R72Pub_Settings::site_id() ) . '</code></p>';
 		if ( get_transient( 'r72pub_lead_capture_save_failed' ) ) {
 			echo '<div class="notice notice-error inline"><p>' . esc_html__( 'A recent form submission could not be saved to the Relaunch72 queue. Check the WordPress database and Thrive submissions.', 'relaunch72-publisher' ) . '</p></div>';
 		}
 		self::form_open( 'lead_capture_save', false );
 		echo '<p><label><input type="checkbox" name="enabled" value="1" ' . checked( ! empty( $settings['enabled'] ), true, false ) . '> ' . esc_html__( 'Enable Lead Capture', 'relaunch72-publisher' ) . '</label></p>';
+		echo '<p><label for="r72_capture_mode">' . esc_html__( 'Capture mode', 'relaunch72-publisher' ) . '</label> <select id="r72_capture_mode" name="mode">';
+		echo '<option value="api" ' . selected( $settings['mode'], 'api', false ) . '>' . esc_html__( 'Thrive API mirror', 'relaunch72-publisher' ) . '</option>';
+		echo '<option value="webhook" ' . selected( $settings['mode'], 'webhook', false ) . '>' . esc_html__( 'First-party Thrive webhook', 'relaunch72-publisher' ) . '</option></select></p>';
 		$fields = array(
 			'form_path'   => __( 'Form identifier field path', 'relaunch72-publisher' ),
 			'form_id'     => __( 'Exact form identifier', 'relaunch72-publisher' ),
@@ -390,7 +399,7 @@ class R72Pub_Admin {
 			'phone_path'  => __( 'WhatsApp or phone field path', 'relaunch72-publisher' ),
 			'pilot_email' => __( 'Pilot email address', 'relaunch72-publisher' ),
 		);
-		echo '<p class="description">' . esc_html__( 'Use the field names from the Thrive submission. A dot separates nested fields. Set a pilot email to capture only that address.', 'relaunch72-publisher' ) . '</p>';
+		echo '<p class="description">' . esc_html__( 'Set a pilot email to capture only that address. Field paths apply to the Thrive API mirror. For the webhook, use the exact form identifier and map fields in Thrive.', 'relaunch72-publisher' ) . '</p>';
 		echo '<table class="form-table" role="presentation"><tbody>';
 		foreach ( $fields as $key => $label ) {
 			echo '<tr><th scope="row"><label for="r72_' . esc_attr( $key ) . '">' . esc_html( $label ) . '</label></th><td><input class="regular-text code" id="r72_' . esc_attr( $key ) . '" type="' . ( 'pilot_email' === $key ? 'email' : 'text' ) . '" name="' . esc_attr( $key ) . '" value="' . esc_attr( $settings[ $key ] ) . '"></td></tr>';
@@ -399,13 +408,31 @@ class R72Pub_Admin {
 		echo '<tr><th scope="row"><label for="r72_lead_key">' . esc_html__( 'Lead signing key', 'relaunch72-publisher' ) . '</label></th><td><input id="r72_lead_key" name="signing_key" class="regular-text" type="password" autocomplete="new-password" maxlength="256" /><p class="description">' . esc_html( R72Pub_Lead_Capture::has_secret() ? __( 'A lead signing key is saved. Leave this blank to keep it.', 'relaunch72-publisher' ) : __( 'Enter the dedicated key configured for this WordPress site in Relaunch72.', 'relaunch72-publisher' ) ) . '</p></td></tr>';
 		echo '</tbody></table>';
 		submit_button( __( 'Save Lead Capture', 'relaunch72-publisher' ) );
-		echo '</form><h2>' . esc_html__( 'Delivery queue', 'relaunch72-publisher' ) . '</h2>';
+		echo '</form>';
+		if ( 'webhook' === $settings['mode'] && '' !== $settings['form_id'] && R72Pub_Lead_Capture::has_secret() ) {
+			self::thrive_webhook_configuration( $settings['form_id'] );
+		}
+		echo '<h2>' . esc_html__( 'Delivery queue', 'relaunch72-publisher' ) . '</h2>';
 		echo '<p>' . esc_html( sprintf( __( 'Pending %1$d · Delivered %2$d · Needs review %3$d', 'relaunch72-publisher' ), (int) ( $counts['pending'] ?? 0 ), (int) ( $counts['delivered'] ?? 0 ), (int) ( $counts['review'] ?? 0 ) ) ) . '</p>';
 		if ( ! empty( $counts['review'] ) && ! empty( $settings['enabled'] ) ) {
 			self::form_open( 'lead_capture_retry', false );
 			submit_button( __( 'Retry review items', 'relaunch72-publisher' ), 'secondary', 'submit', false );
 			echo '</form>';
 		}
+	}
+
+	private static function thrive_webhook_configuration( $form_id ) {
+		echo '<h2>' . esc_html__( 'Thrive webhook configuration', 'relaunch72-publisher' ) . '</h2>';
+		echo '<p>' . esc_html__( 'Webhook URL', 'relaunch72-publisher' ) . ' <code>' . esc_html( R72Pub_Lead_Capture::webhook_url( $form_id ) ) . '</code></p>';
+		echo '<p>' . esc_html__( 'Use POST with JSON and map the email, name and phone fields. Add the X-R72-Thrive-Key header to the server-side webhook connection.', 'relaunch72-publisher' ) . '</p>';
+		$reveal_flag = 'r72pub_webhook_reveal_' . get_current_user_id();
+		if ( '1' === get_transient( $reveal_flag ) ) {
+			delete_transient( $reveal_flag );
+			echo '<p><label for="r72_thrive_webhook_key">' . esc_html__( 'Thrive webhook key', 'relaunch72-publisher' ) . '</label> <input type="text" id="r72_thrive_webhook_key" readonly class="large-text code" value="' . esc_attr( R72Pub_Lead_Capture::webhook_key( $form_id ) ) . '"></p>';
+		}
+		self::form_open( 'lead_capture_reveal', false );
+		submit_button( __( 'Show the Thrive webhook key', 'relaunch72-publisher' ), 'secondary', 'submit', false );
+		echo '</form>';
 	}
 
 	private static function tab_connection() {
