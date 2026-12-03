@@ -118,7 +118,7 @@ export class RecordingTestTransport implements StaffMessageTransport {
   }
 }
 
-export const STAFF_ACTIONS = new Set(['staffWhoAmI', 'staffQueue', 'staffLead', 'staffNote', 'staffCall', 'staffAssign',
+export const STAFF_ACTIONS = new Set(['staffWhoAmI', 'staffQueue', 'staffPipeline', 'staffLead', 'staffNote', 'staffCall', 'staffAssign',
   'staffMoveStage', 'staffAppointment', 'staffUpdateContact', 'staffSend', 'staffActivity', 'staffCreateTask', 'staffCompleteTask',
   'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus']);
 const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus']);
@@ -168,6 +168,7 @@ export class GroupHqStaffCrm {
       switch (action) {
         case 'staffWhoAmI': return this.run(context, async () => ({ ...base, actor: this.actorView(actor) }));
         case 'staffQueue': return { ...base, ...(await this.queue(context, input, actor)) };
+        case 'staffPipeline': return { ...base, ...(await this.pipeline(context, input, actor)) };
         case 'staffLead': return { ...base, actor: this.actorView(actor), ...(await this.lead(context, uuid(input.contactId), actor)) };
         case 'staffNote': return { ...base, ...(await this.note(context, input, actor)) };
         case 'staffCall': return { ...base, ...(await this.call(context, input, actor)) };
@@ -283,6 +284,47 @@ export class GroupHqStaffCrm {
             assignee: person(members, row.next_task_assignee as string | null) } : null,
           opportunity: row.opportunity_id ? { id: row.opportunity_id, status: row.opportunity_status, stage: row.stage_name,
             valueMinor: Number(row.value_minor ?? 0) } : null })) };
+    });
+  }
+
+  private async pipeline(context: DatabaseRequestContext, input: Record<string, unknown>, actor: StaffActor) {
+    const pipelineId = optionalUuid(input.pipelineId);
+    const view = input.view == null ? 'all' : text(input.view, 20);
+    const offset = input.offset == null ? 0 : Number(input.offset);
+    if (!['all', 'mine', 'unassigned'].includes(view) || !Number.isInteger(offset) || offset < 0 || offset > 100000) {
+      throw new StaffCrmError(400, 'invalid_request');
+    }
+    const limit = 50;
+    return this.run(context, async tx => {
+      const { rows: pipelines } = await tx.query<{ id: string; name: string }>(`/* group-hq.staff.pipelines */
+        SELECT id, name FROM app.pipelines WHERE workspace_id=app_private.current_workspace_id() AND status='active'
+        ORDER BY is_default DESC, name, id`);
+      const selected = pipelineId ? pipelines.find(p => p.id === pipelineId) : pipelines[0];
+      if (pipelineId && !selected) throw new StaffCrmError(404, 'not_found');
+      if (!selected) return { pipelines, pipelineId: null, stages: [], cards: [], nextOffset: null };
+      const { rows: stages } = await tx.query<{ id: string; name: string; type: string }>(`
+        SELECT id, name, stage_type AS type FROM app.pipeline_stages
+        WHERE workspace_id=app_private.current_workspace_id() AND pipeline_id=$1::uuid ORDER BY position,id`, [selected.id]);
+      const members = new Map((await this.members(tx)).map(m => [m.user_id, m]));
+      const { rows } = await tx.query<Record<string, unknown>>(`/* group-hq.staff.pipeline.cards */
+        SELECT o.id, o.name, o.contact_id, o.stage_id, o.status, o.row_version, o.value_minor, o.currency,
+          c.display_name AS contact_name, c.owner_user_id, nt.title AS next_task_title, nt.due_at AS next_task_at
+        FROM app.opportunities o
+        JOIN app.contacts c ON c.workspace_id=o.workspace_id AND c.id=o.contact_id
+        LEFT JOIN LATERAL (
+          SELECT t.title, t.due_at FROM app.tasks t
+          WHERE t.workspace_id=c.workspace_id AND t.contact_id=c.id AND t.status='open'
+          ORDER BY t.due_at NULLS LAST,t.created_at,t.id LIMIT 1
+        ) nt ON true
+        WHERE o.workspace_id=app_private.current_workspace_id() AND o.pipeline_id=$1::uuid
+          AND c.deleted_at IS NULL AND c.lifecycle_status<>'archived'
+          AND ($2='all' OR ($2='mine' AND c.owner_user_id=$3::uuid) OR ($2='unassigned' AND c.owner_user_id IS NULL))
+        ORDER BY o.created_at DESC,o.id DESC LIMIT $4 OFFSET $5`, [selected.id, view, actor.userId, limit + 1, offset]);
+      return { pipelines, pipelineId: selected.id, stages, nextOffset: rows.length > limit ? offset + limit : null,
+        cards: rows.slice(0, limit).map(row => ({ id: row.id, name: row.name, contactId: row.contact_id,
+          contactName: row.contact_name, stageId: row.stage_id, status: row.status, rowVersion: Number(row.row_version),
+          valueMinor: Number(row.value_minor), currency: row.currency, owner: person(members, row.owner_user_id as string | null),
+          nextTask: row.next_task_title ? { title: row.next_task_title, dueAt: iso(row.next_task_at) } : null })) };
     });
   }
 
