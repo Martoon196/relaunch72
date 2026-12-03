@@ -39,6 +39,7 @@ import { RecordingTestTransport } from '../integrations/group-hq-crm/staff.js';
 import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/leadrelay/crm-feed.js';
 import { createKpukBriefIntake, loadKpukBriefIntakeConfig, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
 import { createPgCrmTransactionRunner } from '../crm-pg/repository.js';
+import { createHnhLeadIntake, loadHnhLeadConfig, type HnhLeadIntake } from '../integrations/hnh-leads/intake.js';
 import { createWordPressLeadIntake, loadWordPressLeadConfig, type WordPressLeadIntake } from '../integrations/wordpress-leads/intake.js';
 import { createGroupHqWebinarsReadMount } from '../integrations/group-hq-crm/webinars.js';
 import { GroupHqHandoff, loadGroupHqSsoConfig } from './group-hq-sso.js';
@@ -221,6 +222,7 @@ export interface PgPortalPlatform {
   groupHqInboxCrm?: ReturnType<typeof createGroupHqInboxCrmMount>;
   kpukBriefIntake?: KpukBriefIntake;
   wordPressLeadIntake?: WordPressLeadIntake;
+  hnhLeadIntake?: HnhLeadIntake;
   /** LeadRelay enquiries and call results copied into the brand CRM (started by the server; inert unless enabled). */
   leadrelayFeed?: LeadRelayCrmFeed;
   groupHqWebinars?: ReturnType<typeof createGroupHqWebinarsReadMount>;
@@ -1570,6 +1572,13 @@ export async function buildPgPortalPlatform(
     } catch {
       console.warn('Prop Invest UK WordPress lead intake configuration is incomplete or invalid.');
     }
+    let hnhLeadIntake: HnhLeadIntake | undefined;
+    try {
+      const hnhLeadConfig = loadHnhLeadConfig(env, inboxConfig);
+      if (hnhLeadConfig) hnhLeadIntake = createHnhLeadIntake(hnhLeadConfig, createPgCrmTransactionRunner(commandPool));
+    } catch {
+      console.warn('Hello New Home lead intake configuration is incomplete or invalid.');
+    }
     const auth = new PgPortalAuthService({ readPool: webPool, commandPool: identityPool });
     const crm = createPgPortalCrmService({
       webPool,
@@ -1629,6 +1638,7 @@ export async function buildPgPortalPlatform(
       groupHqInboxCrm,
       kpukBriefIntake,
       wordPressLeadIntake,
+      hnhLeadIntake,
       leadrelayFeed,
       groupHqWebinars,
       groupHqSso,

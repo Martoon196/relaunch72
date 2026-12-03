@@ -65,9 +65,12 @@ export function loadInboxCrmConfig(env: NodeJS.ProcessEnv): InboxCrmConfig | und
   if (secret.length < 32 || secret.length > 256) throw new Error('Inbox command credential is incomplete');
   const parsed: unknown = JSON.parse(raw);
   if (!record(parsed) || !Object.keys(parsed).length || Object.keys(parsed).length > 7) throw new Error('Inbox scope configuration is invalid');
+  const hnh = env.R72_GROUP_HQ_HNH_INBOX_SCOPE?.trim();
+  const entries = Object.entries(parsed);
+  if (hnh && !Object.hasOwn(parsed, 'hnh')) entries.push(['hnh', JSON.parse(hnh)]);
   const scopes: Record<string, InboxCrmScope> = {};
   const workspaces = new Set<string>();
-  for (const [brand, value] of Object.entries(parsed)) {
+  for (const [brand, value] of entries) {
     if (!BRAND.test(brand) || !record(value) || !Array.isArray(value.actorEmails) || !value.actorEmails.length
         || value.actorEmails.length > 10 || value.actorEmails.some(e => typeof e !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(e))) {
       throw new Error('Inbox scope configuration is invalid');
