@@ -17,7 +17,8 @@ import { EMAIL_ALLOWLIST_MIGRATION, EMAIL_ALLOWLIST_CHECKSUM } from './email-all
 import { AFFILIATE_MIGRATION, AFFILIATE_CHECKSUM } from './affiliate-schema.js';
 import { MHP_BOOK_CRM_MIGRATION, MHP_BOOK_CRM_CHECKSUM } from './mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_MIGRATION, GROUP_HQ_STAFF_CHECKSUM } from './group-hq-staff-schema.js';
-import { GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CHECKSUM } from './group-hq-staff-email-schema.js';
+import { GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION,
+  GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM } from './group-hq-staff-email-schema.js';
 import {
   DEFAULT_MIGRATIONS_DIR,
   discoverMigrations,
@@ -351,6 +352,12 @@ export async function assertRuntimeSchemaCurrent(
       && migrations[159]?.checksum===GROUP_HQ_STAFF_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_MIGRATION)===GROUP_HQ_STAFF_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_EMAIL_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_MIGRATION);
+  // And once more: a 161-file build stays ready after the exact additive 162 (its unknown answers become unconfirmed and
+  // are only looked up; 0162 never answers it 'reconcile'). It helps only a 161-file build that contains this code.
+  if (migrations.length===161 && migrations[160]?.filename===GROUP_HQ_STAFF_EMAIL_MIGRATION
+      && migrations[160]?.checksum===GROUP_HQ_STAFF_EMAIL_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION);
   validateAppliedState(migrations, applied);
   const pending = migrations.filter((migration) => !applied.has(migration.filename));
   if(methodSchemaBridgeAllowed(migrations,applied,env))return;

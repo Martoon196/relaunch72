@@ -11,7 +11,8 @@ import { EMAIL_ALLOWLIST_CHECKSUM, EMAIL_ALLOWLIST_MIGRATION } from '../../src/d
 import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-schema.js';
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
-import { GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
+import { GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM,
+  GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
 import assert from 'node:assert/strict';
 import { CREATIVE_STUDIO_CHECKSUM } from '../../src/db/creative-studio-schema.js';
 import { createHash } from 'node:crypto';
@@ -180,6 +181,7 @@ const migration158Url = new URL('../../src/db/migrations/0158_affiliate_studio.s
 const migration159Url = new URL('../../src/db/migrations/0159_mhp_book_crm.sql', import.meta.url);
 const migration160Url = new URL('../../src/db/migrations/0160_group_hq_staff_crm.sql', import.meta.url);
 const migration161Url = new URL('../../src/db/migrations/0161_group_hq_staff_email.sql', import.meta.url);
+const migration162Url = new URL('../../src/db/migrations/0162_group_hq_staff_email_confirm.sql', import.meta.url);
 
 /** Frozen on the completed run; the 131-compatible bridge admits exactly this applied row. */
 const SEO_BLOG_SOCIAL_PROMOTION_CHECKSUM = '6a413abf1e1f04c7ce7cfa181c2ee6c7ced7b0155fcc2c4106ff860c98fa03cb';
@@ -780,6 +782,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     { filename: MHP_BOOK_CRM_MIGRATION, version: 159 },
     { filename: GROUP_HQ_STAFF_MIGRATION, version: 160 },
     { filename: GROUP_HQ_STAFF_EMAIL_MIGRATION, version: 161 },
+    { filename: GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION, version: 162 },
   ]);
   const sources = [
     (await readFile(migration7Url, 'utf8')).replace(/\r\n?/g, '\n'),
@@ -937,6 +940,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     (await readFile(migration159Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration161Url, 'utf8')).replace(/\r\n?/g, '\n'),
+    (await readFile(migration162Url, 'utf8')).replace(/\r\n?/g, '\n'),
   ];
   // A source list shorter than the discovered tail would hash `undefined` and
   // pass nothing; make the pairing itself an assertion.
@@ -966,6 +970,7 @@ test('bundled migration discovery orders and checksums through source refresh re
   assert.equal(tail.find(m=>m.version===159)?.checksum, MHP_BOOK_CRM_CHECKSUM);
   assert.equal(tail.find(m=>m.version===160)?.checksum, GROUP_HQ_STAFF_CHECKSUM);
   assert.equal(tail.find(m=>m.version===161)?.checksum, GROUP_HQ_STAFF_EMAIL_CHECKSUM);
+  assert.equal(tail.find(m=>m.version===162)?.checksum, GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM);
   for (const [index, migration] of tail.entries()) {
     assert.equal(migration!.checksum, createHash('sha256').update(sources[index]!, 'utf8').digest('hex'));
   }
@@ -2160,4 +2165,57 @@ test('0161 staff email: widens only 0160 checks, definer-only, re-checks before 
   assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.ghq_message_deliveries\(uuid\) TO r72_web, r72_crm_command;/);
   assert.doesNotMatch(sql, /ghq_email_dispatch_claim\(uuid,integer\)[^;]*TO r72_web/);
   assert.doesNotMatch(sql, /GRANT [^;]*(DELETE|TRUNCATE)[^;]* TO r72_ghq_staff_definer/);
+});
+
+test('0162 staff email confirm: a message the provider may have is never sent again; only a verified bounce of this workspace suppresses', async () => {
+  const raw = (await readFile(migration162Url, 'utf8')).replace(/\r\n?/g, '\n');
+  const sql = normalise(raw);
+  assert.equal(createHash('sha256').update(raw, 'utf8').digest('hex'), GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM);
+  assert.doesNotMatch(sql, /\b(DROP TABLE|DROP FUNCTION|DROP POLICY|TRUNCATE|DELETE FROM|ALTER TABLE app\.|ALTER POLICY)/i,
+    'nothing is dropped or deleted; no app table or existing policy is altered');
+  // Only two CHECKs are dropped, each re-added wider (a status and three history kinds).
+  assert.deepEqual([...sql.matchAll(/DROP CONSTRAINT (\w+)/g)].map(m => m[1]).sort(), ['ghq_crm_message_events_kind_check', 'ghq_crm_messages_status_check']);
+  assert.match(sql, /CHECK \(status IN \('queued','dispatching','unconfirmed','provider_accepted','delivered','test_delivered','failed','received'\)\)/);
+  // Replaced functions keep their signatures (and so their grants); every definer pins its search path.
+  assert.deepEqual([...sql.matchAll(/CREATE OR REPLACE FUNCTION app_private\.(\w+)\(/g)].map(m => m[1]).sort(),
+    ['ghq_email_dispatch_claim', 'ghq_email_dispatch_settle', 'ghq_email_due', 'ghq_point_blocked']);
+  const definers = (sql.match(/SECURITY DEFINER/g) ?? []).length;
+  assert.equal(definers, 6);
+  assert.equal((sql.match(/SECURITY DEFINER SET search_path=pg_catalog/g) ?? []).length, definers);
+  assert.match(sql, /SET LOCAL ROLE r72_ghq_staff_definer; CREATE OR REPLACE FUNCTION app_private\.ghq_point_blocked/, 'owned by the 0160 definer role');
+  const between = (from: string, to: string) => sql.slice(sql.indexOf(from), sql.indexOf(to));
+  // The claim: whatever may be at the provider is 'confirm' (look up only); every re-check stays before a 'send' lease.
+  const claim = between('CREATE OR REPLACE FUNCTION app_private.ghq_email_dispatch_claim', 'CREATE FUNCTION app_private.ghq_email_dispatch_handover');
+  assert.match(claim, /IF v_m\.status='unconfirmed' OR v_m\.unconfirmed_since IS NOT NULL OR v_m\.handover_attempt IS NOT NULL THEN/);
+  const confirm = claim.slice(claim.indexOf("IF v_m.status='unconfirmed' OR"), claim.indexOf("outcome := 'confirm'"));
+  assert.doesNotMatch(confirm, /attempts=|to_address|mail_body/, 'a lookup is not an attempt and carries nothing to send');
+  const sendLease = claim.lastIndexOf("SET status='dispatching'");
+  for (const check of ["'workspace_inactive'", "'sender_unavailable'", "'sender_changed'", 'can_write_workspace(v_m.queued_by_user_id, v_ws)',
+    "'gave_up'", "'expired'", "ghq_point_blocked(v_m.contact_point_id, 'email')"]) {
+    assert.ok(claim.indexOf(check) > claim.indexOf("outcome := 'confirm'") && claim.indexOf(check) < sendLease, `${check} before the send lease`);
+  }
+  assert.doesNotMatch(claim, /'reconcile'|'reconcile_only'/, '0161 reconcile-then-send is no longer answered');
+  // The handover needs the live lease of a send claim.
+  const handover = between('CREATE FUNCTION app_private.ghq_email_dispatch_handover', 'CREATE OR REPLACE FUNCTION app_private.ghq_email_dispatch_settle');
+  assert.match(handover, /v_m\.lease_token IS DISTINCT FROM p_lease OR v_m\.lease_expires_at <= v_now OR v_m\.unconfirmed_since IS NOT NULL/);
+  // The settle: only the lease holder; an unconfirmed message can only be found or looked for again; unknown is unconfirmed.
+  const settle = between('CREATE OR REPLACE FUNCTION app_private.ghq_email_dispatch_settle', 'CREATE OR REPLACE FUNCTION app_private.ghq_email_due');
+  assert.match(settle, /v_m\.lease_token IS DISTINCT FROM p_lease THEN RETURN 'stale'/);
+  assert.match(settle, /IF v_m\.unconfirmed_since IS NOT NULL AND p_result NOT IN \('reconciled','not_found'\) THEN RAISE/);
+  assert.match(settle, /SET status='unconfirmed', unconfirmed_since=v_now, hold_reason='confirming'/);
+  assert.match(settle, /v_review := v_age >= interval '24 hours'/);
+  assert.match(settle, /hold_reason=CASE WHEN v_review THEN 'needs_review' ELSE 'confirming' END/);
+  // The bounce: worker context only, the current workspace's own message, provider id and recipient; then a suppression
+  // the policy limits to this workspace, email, purpose-free, this source and three reasons.
+  const bounce = between('CREATE FUNCTION app_private.ghq_email_bounce_record', 'REVOKE CREATE ON SCHEMA');
+  assert.match(bounce, /IF v_ws IS NULL OR v_caller IS NOT NULL THEN RAISE EXCEPTION 'ghq:forbidden'/);
+  assert.match(bounce, /WHERE m\.workspace_id=v_ws AND m\.id=p_message_id/);
+  assert.match(bounce, /v_m\.provider_message_id<>p_provider_message_id\) THEN RETURN 'mismatch'/);
+  assert.match(bounce, /lower\(btrim\(v_value\)\) <> lower\(btrim\(p_email\)\) THEN RETURN 'mismatch'/);
+  assert.match(bounce, /WHERE p\.workspace_id=v_ws AND p\.kind='email'/);
+  assert.match(sql, /CREATE POLICY ghq_staff_bounce_suppression ON app\.communication_suppression_events FOR INSERT TO r72_ghq_staff_definer WITH CHECK \(workspace_id=app_private\.current_workspace_id\(\) AND channel='email' AND state='suppressed' AND purpose IS NULL AND source='ghq\.postmark\.bounce' AND actor_kind='webhook' AND actor_user_id IS NULL AND reason IN \('hard_bounce','spam_complaint','recipient_unsubscribe'\)\);/);
+  // New functions: the CRM command identity only.
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.ghq_email_dispatch_handover\(uuid,uuid\), app_private\.ghq_email_bounce_record\(uuid,text,text,text,text,timestamptz,text\) TO r72_crm_command;/);
+  assert.doesNotMatch(sql, /TO r72_web/);
+  assert.doesNotMatch(sql, /GRANT [^;]*(DELETE|TRUNCATE|UPDATE)[^;]* ON app\./, 'no update or delete on any app table');
 });

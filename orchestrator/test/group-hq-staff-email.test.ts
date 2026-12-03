@@ -1,6 +1,6 @@
 /**
- * Staff email (0161) decisions without a database or a network: configuration, the brand connection's sending rules,
- * test mode, the caps, reconciliation and the providers. The database half is proven in
+ * Staff email (0161, 0162) decisions without a database or a network: configuration, the brand connection's sending
+ * rules, test mode, the caps, the handover, confirm-only lookups and the providers. The database half is proven in
  * test/db/group-hq-staff-email.integration.test.ts.
  */
 import assert from 'node:assert/strict';
@@ -24,28 +24,30 @@ function config(overrides: Partial<SendingConfig> = {}): SendingConfig {
     ...overrides };
 }
 
-/** A pool whose transactions answer the 0161 functions from a script, and record every settle. */
-function fakePool(claim: Record<string, unknown>) {
-  const settles: unknown[][] = [];
+/** A pool whose transactions answer the 0161/0162 functions from a script, and record every handover and settle. */
+function fakePool(claim: Record<string, unknown>, handover = 'ok') {
+  const settles: unknown[][] = [], handovers: unknown[][] = [];
   const pool = { async connect() {
     return { async query(sql: string, values?: unknown[]) {
       if (sql.includes('ghq_email_dispatch_claim')) return { rows: [claim] };
+      if (sql.includes('ghq_email_dispatch_handover')) { handovers.push(values ?? []); return { rows: [{ value: handover }] }; }
       if (sql.includes('ghq_email_dispatch_settle')) {
         settles.push(values ?? []);
         const result = values?.[2];
-        return { rows: [{ value: result === 'accepted' || result === 'reconciled' ? 'provider_accepted' : result === 'rejected' ? 'failed' : result === 'unknown' ? 'unknown' : 'queued' }] };
+        return { rows: [{ value: result === 'accepted' || result === 'reconciled' ? 'provider_accepted' : result === 'rejected' ? 'failed'
+          : result === 'unknown' || result === 'not_found' ? 'unconfirmed' : 'queued' }] };
       }
       return { rows: [] };
     }, release() {} };
   } } as unknown as Pick<Pool, 'connect'>;
-  return { pool, settles };
+  return { pool, settles, handovers };
 }
 const claimRow = (overrides: Record<string, unknown> = {}) => ({ outcome: 'send', lease: randomUUID(), attempt_no: 1, from_address: 'hello@kpuk.example.com',
   from_label: 'Key Properties UK', to_address: 'lead@example.test', mail_subject: 'Hello', mail_body: 'Body', staff_user_id: randomUUID(), block_code: null, ...overrides });
 
 function transport(options: { claim?: Record<string, unknown>; config?: SendingConfig | null; reserve?: ReserveOutcome; provider?: StaffEmailProvider | null;
-    eligible?: boolean; brands?: readonly string[] } = {}) {
-  const { pool, settles } = fakePool(options.claim ?? claimRow());
+    eligible?: boolean; brands?: readonly string[]; handover?: string } = {}) {
+  const { pool, settles, handovers } = fakePool(options.claim ?? claimRow(), options.handover);
   const reserves: unknown[][] = [], protectionSettles: unknown[][] = [];
   const provider = options.provider === undefined ? new StubStaffEmailProvider() : options.provider;
   const t = new StaffEmailTransport({ pool, vault, provider, brands: options.brands ?? ['kp'], workspaces: { kp: KP }, allowed: true,
@@ -55,7 +57,7 @@ function transport(options: { claim?: Record<string, unknown>; config?: SendingC
       async reserve(...args) { reserves.push(args); return options.reserve ?? 'ok'; },
       async settle(...args) { protectionSettles.push(args); },
     } });
-  return { t, settles, reserves, protectionSettles, provider };
+  return { t, settles, reserves, protectionSettles, provider, handovers };
 }
 
 test('configuration: staff email is off unless stub or live is named, and only for KPUK unless other brands are named', () => {
@@ -116,7 +118,7 @@ test('one reservation per attempt against the caps; a refused reservation holds;
   assert.equal((capped.provider as StubStaffEmailProvider).calls.length, 0);
   const stub = new StubStaffEmailProvider(); stub.script.push('unknown_lost');
   const unknown = transport({ provider: stub });
-  assert.deepEqual(await unknown.t.dispatch(KP, randomUUID()), { status: 'unknown', code: 'outcome_unknown' });
+  assert.deepEqual(await unknown.t.dispatch(KP, randomUUID()), { status: 'unconfirmed', code: 'outcome_unknown' });
   assert.equal(unknown.protectionSettles.length, 0, 'a reservation whose outcome is unknown stays counted');
   const busy = new StubStaffEmailProvider(); busy.script.push('transient');
   const retry = transport({ provider: busy });
@@ -124,24 +126,46 @@ test('one reservation per attempt against the caps; a refused reservation holds;
   assert.deepEqual([retry.settles[0]![2], retry.settles[0]![6], retry.protectionSettles[0]![2]], ['retry', 60, false]);
 });
 
-test('reconcile: an earlier attempt found at the provider is recorded, never re-sent; reconcile_only never sends', async () => {
+test('handover: recorded before the provider call; a stale handover calls nobody and gives the reservation back', async () => {
   const id = randomUUID();
-  const stub = new StubStaffEmailProvider();
+  const ok = transport({ claim: claimRow({ attempt_no: 2 }) });
+  assert.equal((await ok.t.dispatch(KP, id)).status, 'provider_accepted');
+  assert.equal(ok.handovers.length, 1);
+  assert.equal(ok.handovers[0]![0], id);
+  const stale = transport({ handover: 'stale' });
+  assert.deepEqual(await stale.t.dispatch(KP, randomUUID()), { status: 'busy', code: 'lease_lost' });
+  assert.deepEqual([(stale.provider as StubStaffEmailProvider).calls.length, stale.reserves.length, stale.protectionSettles[0]?.[2], stale.settles.length],
+    [0, 1, false, 0]);
+});
+
+test('confirm: a message the provider may have is only looked up, never sent; an empty search keeps it unconfirmed', async () => {
+  const id = randomUUID();
+  // Accepted earlier, but the provider's search lags: two empty answers, then found. No second send at any point.
+  const stub = new StubStaffEmailProvider(); stub.indexDelay = 2;
   await stub.send({ token: 't', stream: 'outbound', messageId: id, workspaceId: KP, from: 'a', fromName: 'a', replyTo: 'a', to: 'b', subject: 's', body: 'b' });
-  const found = transport({ provider: stub, claim: claimRow({ outcome: 'reconcile', attempt_no: 2 }) });
+  for (const expected of ['not_found', 'not_found']) {
+    const lagging = transport({ provider: stub, claim: claimRow({ outcome: 'confirm', attempt_no: 1 }) });
+    assert.deepEqual(await lagging.t.dispatch(KP, id), { status: 'unconfirmed', code: expected });
+    assert.deepEqual([lagging.settles[0]![2], lagging.settles[0]![4], lagging.reserves.length, lagging.handovers.length], ['not_found', 'not_found', 0, 0]);
+  }
+  const found = transport({ provider: stub, claim: claimRow({ outcome: 'confirm', attempt_no: 1 }) });
   assert.equal((await found.t.dispatch(KP, id)).status, 'provider_accepted');
-  assert.deepEqual([found.settles[0]![2], stub.calls.length, found.reserves.length], ['reconciled', 1, 0]);
-  const blocked = transport({ claim: claimRow({ outcome: 'reconcile_only', block_code: 'opted_out' }) });
-  assert.deepEqual(await blocked.t.dispatch(KP, randomUUID()), { status: 'failed', code: 'opted_out' });
-  assert.deepEqual([blocked.settles[0]![2], (blocked.provider as StubStaffEmailProvider).calls.length], ['rejected', 0]);
-  // While the provider cannot be asked, the lease is kept (unknown), and nothing is sent.
-  const unasked = transport({ claim: claimRow({ outcome: 'reconcile' }), config: config({ status: 'needs_attention', sealedServerToken: null }) });
-  assert.deepEqual(await unasked.t.dispatch(KP, randomUUID()), { status: 'unknown', code: 'connection_unavailable' });
+  assert.deepEqual([found.settles[0]![2], found.protectionSettles[0], stub.calls.length], ['reconciled', [KP, `ghq:${id}:1`, true], 1]);
+  // Never accepted: still never sent; the database decides when to look again and when to hold it for review.
+  const lost = transport({ claim: claimRow({ outcome: 'confirm' }) });
+  assert.deepEqual(await lost.t.dispatch(KP, randomUUID()), { status: 'unconfirmed', code: 'not_found' });
+  assert.equal((lost.provider as StubStaffEmailProvider).calls.length, 0);
+  // The provider or the connection cannot be asked: still unconfirmed, nothing sent.
+  const down = { name: 'stub', send: async () => { throw new Error('never'); }, find: async () => ({ unavailable: true }), status: async () => ({ state: 'pending' }) } as unknown as StaffEmailProvider;
+  assert.deepEqual(await transport({ provider: down, claim: claimRow({ outcome: 'confirm' }) }).t.dispatch(KP, randomUUID()), { status: 'unconfirmed', code: 'provider_unavailable' });
+  const unasked = transport({ claim: claimRow({ outcome: 'confirm' }), config: config({ status: 'needs_attention', sealedServerToken: null }) });
+  assert.deepEqual(await unasked.t.dispatch(KP, randomUUID()), { status: 'unconfirmed', code: 'connection_unavailable' });
   assert.equal((unasked.provider as StubStaffEmailProvider).calls.length, 0);
 });
 
 test('a claim that is refused, busy or already settled hands nothing over', async () => {
-  for (const outcome of ['failed', 'busy', 'not_due', 'done', 'not_email', 'not_found']) {
+  // 0161's 'reconcile' answers are no longer given; if one ever arrived it would send nothing.
+  for (const outcome of ['failed', 'busy', 'not_due', 'done', 'not_email', 'not_found', 'reconcile', 'reconcile_only']) {
     const { t, provider, reserves } = transport({ claim: claimRow({ outcome, block_code: outcome === 'failed' ? 'opted_out' : null }) });
     await t.dispatch(KP, randomUUID());
     assert.deepEqual([(provider as StubStaffEmailProvider).calls.length, reserves.length], [0, 0], outcome);

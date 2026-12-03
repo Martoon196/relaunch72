@@ -54,6 +54,10 @@ The staff member's name never appears in the email.
        is tried again every 15 minutes.
    - **Reservation.** One reservation is made against the brand's caps, with
      key `ghq:<message>:<attempt>`.
+   - **Handover (0162).** `ghq_email_dispatch_handover` records, in its own
+     committed transaction, that this attempt is about to reach the provider.
+     If the lease was lost first, the reservation is released and nothing is
+     sent.
    - **Provider.** The message goes to Postmark on the connection's own
      server token and the transactional `outbound` stream, carrying metadata
      `ghq_message_id`.
@@ -61,11 +65,11 @@ The staff member's name never appears in the email.
    - accepted → `provider_accepted`;
    - refused → `failed`;
    - busy → retried after 1, 5, 15, 60 and 240 minutes;
-   - no answer → kept as `dispatching` until the lease runs out.
-4. **After a lost answer.** The next claim must **look the message up at the
-   provider** by its `ghq_message_id` before sending again.
-   - If the provider has it, it is recorded as accepted.
-   - If a re-check now refuses the send, it is looked up but never sent.
+   - no answer → `unconfirmed` (see below).
+4. **A worker that stops.** If the lease runs out:
+   - before the handover, nothing can have reached the provider, so the next
+     claim re-checks everything and sends (attempt + 1);
+   - after the handover, the message becomes `unconfirmed`.
 5. **Delivery.** A sweeper (every minute, when on) checks accepted messages
    for delivery for 7 days:
    - delivered → `delivered`;
@@ -74,6 +78,54 @@ The staff member's name never appears in the email.
 Only the lease holder can settle an attempt, so two workers, a double click or
 a retried request never send twice.
 
+### Ambiguous outcomes (`unconfirmed`, 0162)
+
+Postmark may have accepted a message whose answer was lost, and its message
+search can lag behind. So an empty search is **not** proof that nothing was
+sent, and an `unconfirmed` message is **never sent again automatically**.
+
+- Its only claim is `confirm`: a search by `ghq_message_id` that never sends.
+- Found → the reservation is settled as sent and the message becomes
+  `provider_accepted` (`reconciled`).
+- Not found → it stays `unconfirmed` (hold reason `confirming`) and is looked
+  up again after 2, 5, 15, 30 and 60 minutes, then every 3 hours.
+- After 24 hours unconfirmed, the hold reason becomes `needs_review` (one
+  `review_needed` event). It is still looked up every 6 hours until 7 days,
+  then no longer. Staff see "Needs review: check with the contact before
+  sending again". There is no owner action to resolve it yet.
+- Provider or connection unavailable → it stays unconfirmed and is looked up
+  later.
+- Lookups do not count as attempts; repeated `not_found` lookups are recorded
+  once, not on every check.
+
+### Bounces and complaints (0162)
+
+A staff email's bounce reaches the existing Postmark webhook:
+`POST /api/provider-webhooks/postmark/conn-<workspace hex>`, Basic auth with
+the connection's source key and webhook secret.
+
+- Only an authenticated connection source is used, and only its own Postmark
+  server (another ServerID is answered 200 `ignored`).
+- An `outbound` stream event without `ghq_message_id` metadata is ignored.
+- `ghq_email_bounce_record` (worker context, the source's own workspace)
+  accepts it only if the message is in that workspace, was handed over, and
+  its provider MessageID and recipient match. Otherwise it answers
+  `not_found` or `mismatch` and writes nothing, so another brand's webhook
+  can never suppress a contact here.
+- A hard bounce, spam complaint or unsubscribe writes a workspace email
+  suppression (source `ghq.postmark.bounce`) for every live email point in
+  the workspace with that address. A replayed event answers `replayed`.
+- A hard or soft bounce fails the message; a complaint keeps its state and
+  adds a `complained` event.
+- The next send to that address is refused when queued (`email_bounced`, or
+  `opted_out` for a complaint), and a message already queued fails at its
+  claim.
+- The event also counts towards the connection's bounce and complaint rates
+  in sender protection.
+
+These suppressions are in the CRM only; the 0153 block ledger covers only MHP
+and PP.
+
 ## On the lead timeline
 
 Each sent email shows:
@@ -81,9 +133,11 @@ Each sent email shows:
 - the member of staff who sent it;
 - the business sender;
 - its state: `queued` (with a hold reason if held), `dispatching`,
+  `unconfirmed` (with `confirming` or `needs_review` and the next lookup),
   `provider_accepted`, `delivered` or `failed` (with the failure code);
 - attempts, the next try, and a history of what happened (retry scheduled, no
-  answer, looked up, accepted, delivered, bounced, failed).
+  answer, looked up, needs review, accepted, delivered, bounced, complaint,
+  failed).
 
 ## Configuration
 
@@ -95,7 +149,7 @@ Each sent email shows:
 The brand's connection is also gated by the existing switches:
 
 - `EMAIL_CONNECT=enabled`;
-- bounce handling on;
+- bounce handling on (the staff bounce path is only wired when it is);
 - `EMAIL_CONNECTION_KEY` (needed to open the server token).
 
 Owner actions on the bridge:
@@ -123,6 +177,14 @@ could not be checked from this change. In order:
      `/team/senders`;
    - bind it to "KPUK email connection";
    - check that `staffEmailStatus` shows it on the connection's domain.
-5. **Deployment:**
+5. **Postmark `outbound` webhook (not automated yet).** "Connect email"
+   creates the bounce webhook on the Broadcast stream only. The KPUK server
+   also needs one on the `outbound` stream: the same URL and Basic
+   credentials, with Bounce and SpamComplaint on. The webhook secret is sealed
+   and nobody can read it, so this needs a code change (Connect/Repair also
+   creating it) or a secret rotation; it cannot be set by hand.
+6. **Deployment:**
+   - apply 0162 first (a 0161 build stays ready on it), then deploy the build
+     that contains 0162;
    - set `GHQ_STAFF_EMAIL=stub` and send to a test address first;
    - then set `GHQ_STAFF_EMAIL=live`.

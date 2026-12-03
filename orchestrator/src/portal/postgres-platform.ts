@@ -36,7 +36,7 @@ import { requestDatabaseContext } from '../db/rls.js';
 import { createGroupHqCrmReadMount, loadGroupHqCrmConfig } from '../integrations/group-hq-crm/read.js';
 import { createGroupHqInboxCrmMount, createInboxCrmRunner, loadInboxCrmConfig, type InboxCrmConfig } from '../integrations/group-hq-crm/inbox.js';
 import { RecordingTestTransport, type StaffMessageTransport } from '../integrations/group-hq-crm/staff.js';
-import { PostmarkStaffEmailProvider, StaffEmailTransport, StubStaffEmailProvider, staffEmailBrands, staffEmailMode } from '../integrations/group-hq-crm/staff-email.js';
+import { PostmarkStaffEmailProvider, STAFF_EMAIL_STREAM, StaffEmailTransport, StubStaffEmailProvider, staffEmailBrands, staffEmailMode } from '../integrations/group-hq-crm/staff-email.js';
 import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/leadrelay/crm-feed.js';
 import { createGroupHqWebinarsReadMount } from '../integrations/group-hq-crm/webinars.js';
 import { GroupHqHandoff, loadGroupHqSsoConfig } from './group-hq-sso.js';
@@ -1559,6 +1559,9 @@ export async function buildPgPortalPlatform(
           brands, workspaces, allowed: storedSendingAllowed, eligible: workspaceId => emailConnectEligibility.allowed(workspaceId),
           log: line => console.info(line) });
         staffTransport.push(staffEmail);
+        // 0162: a bounce, complaint or provider unsubscribe on a stored connection's transactional stream, authenticated by
+        // that connection's own webhook, reaches the staff message it names (whatever the mode: mail already sent still bounces).
+        if (emailBounceHandling) emailBounces.setStaffBounces({ stream: STAFF_EMAIL_STREAM, record: input => staffEmail.recordBounce(input) });
         if (mode !== 'off') {
           const sweep = (): void => { for (const brand of brands) if (workspaces[brand]) void staffEmail.sweep(workspaces[brand]!).catch(() => undefined); };
           const timer = setInterval(sweep, 60_000);

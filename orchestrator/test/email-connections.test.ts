@@ -832,8 +832,11 @@ test('only sender protection (release 2) reads the connection, its mode and its 
     const text = await readFile(file, 'utf8');
     if (pattern.test(text)) readers.push(path.relative(root, file));
   }
-  // Only the composition (platform, portal deps, router mount) and the schema gates know about it; no send path does.
-  assert.deepEqual(readers.sort(), ['db/email-connection-schema.ts', 'db/email-protection-schema.ts', 'portal/postgres-platform.ts', 'portal/router.ts'].sort());
+  // Only the composition (platform, portal deps, router mount) and the schema gates know about it; no send path does,
+  // except Group HQ staff one-to-one email (0161/0162): it sends only on sender protection's plan (sendingPlan, reserve,
+  // settle) and opens the connection's sealed server token with the vault to look a message up at the provider.
+  assert.deepEqual(readers.sort(), ['db/email-connection-schema.ts', 'db/email-protection-schema.ts', 'integrations/group-hq-crm/staff-email.ts',
+    'portal/postgres-platform.ts', 'portal/router.ts'].sort());
   // PP's follow-up sender takes the plan it is given; MHP, the platform's own mail and webinars never see a connection.
   for (const sender of ['pp-followup/mail.ts', 'pp-followup/dispatch.ts', 'mhp/marketing-mail.ts', 'mhp/transactional-mail.ts', 'email/postmark.ts', 'webinars/messages.ts']) {
     assert.doesNotMatch(await readFile(path.join(root, sender), 'utf8'), pattern, sender);

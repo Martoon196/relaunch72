@@ -21,6 +21,12 @@
  * sample addresses. For a stored connection, an event whose ServerID is not the
  * connection's own, or that cannot be read, is therefore answered 200 and
  * nothing is recorded. Configured sources behave exactly as before.
+ *
+ * Staff one-to-one email (Group HQ, 0162) goes out on a stored connection's transactional stream ('outbound'), which is
+ * not one of the source's marketing streams. With a staff bounce sink set, a bounce or spam complaint on that stream is
+ * handed to it with the workspace of THIS authenticated source and the event's own ghq_message_id; the sink acts only on
+ * that workspace's own message, provider message id and recipient. It is counted for sender protection like the
+ * connection's other bounces. Without a sink, that stream is ignored exactly as before.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -184,7 +190,9 @@ export function createPostmarkBounceWebhook(input: { service: EmailBounceService
       // Sender protection's counter for a stored connection's own server and stream (0156), whatever the blocking reads.
       const counter = readPostmarkCounter(payload);
       const countIt = async (): Promise<void> => {
-        if (!source.connection || !service.counterSink || !counter || !source.serverId || counter.serverId !== source.serverId || !source.streams.has(counter.stream)) return;
+        const staffStream = service.staffBounces?.stream;
+        if (!source.connection || !service.counterSink || !counter || !source.serverId || counter.serverId !== source.serverId
+            || !(source.streams.has(counter.stream) || counter.stream === staffStream)) return;
         await service.counterSink({ workspaceId: source.workspaceId, kind: counter.kind, key: counter.key, at: counter.at });
       };
       if (reading.outcome === 'ignored') {
@@ -204,6 +212,29 @@ export function createPostmarkBounceWebhook(input: { service: EmailBounceService
         // The right secret on another server's webhook is a set-up mistake; refuse it loudly, apply nothing.
         log(JSON.stringify({ event: 'email.bounces.webhook_wrong_server', source: source.key }));
         send(res, 403, { error: 'wrong_server' });
+        return true;
+      }
+      const staff = source.connection ? service.staffBounces : null;
+      if (staff && event.stream === staff.stream && !source.streams.has(event.stream)) {
+        const messageId = event.metadata.ghq_message_id;
+        // Only a bounce or a complaint names the message it is about; a subscription change on this stream is not acted on.
+        if (event.kind === 'resubscribed' || !event.counts || !messageId) {
+          log(JSON.stringify({ event: 'email.bounces.webhook_staff_ignored', source: source.key, kind: event.kind }));
+          send(res, 200, { received: true, outcome: 'ignored' });
+          return true;
+        }
+        let staffOutcome: string;
+        try {
+          staffOutcome = await staff.record({ workspaceId: source.workspaceId, messageId, providerMessageId: event.providerMessageId ?? null,
+            email: event.email, kind: event.kind, eventId: event.eventId, at: event.at });
+          await countIt();
+        } catch {
+          log(JSON.stringify({ event: 'email.bounces.webhook_effect_failed', source: source.key, kind: event.kind, stream: 'staff' }));
+          send(res, 503, { error: 'temporarily_unavailable' }, { 'retry-after': '60' });
+          return true;
+        }
+        log(JSON.stringify({ event: 'email.bounces.webhook_staff', source: source.key, kind: event.kind, outcome: staffOutcome }));
+        send(res, 200, { received: true, outcome: event.kind, staff: staffOutcome });
         return true;
       }
       const streamKind = source.streams.get(event.stream);

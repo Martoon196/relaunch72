@@ -13,8 +13,17 @@
  *      connection's domain, and in test mode the recipient must be on the connection's test list. Otherwise the message
  *      is held (stays queued, with the reason) and tried again later.
  *   3. One reservation against the brand's caps (email_send_reserve, key ghq:<message>:<attempt>), then the provider.
- *   4. The answer is settled under the lease: accepted, rejected (failed), retry later, or unknown. An unknown answer is
- *      never sent again blind: the next claim looks the message up at the provider by its ghq_message_id metadata.
+ *   4. The handover is recorded and committed (0162 ghq_email_dispatch_handover), then the provider is called. From that
+ *      moment the message is never sent again unless the provider definitively said it did not take it.
+ *   5. The answer is settled under the lease: accepted, rejected (failed), retry later (it certainly did not go), or
+ *      unknown. An unknown answer, or a lease that ran out after the handover, makes the message 'unconfirmed': it is only
+ *      ever looked up at the provider by its ghq_message_id metadata ('confirm' claims). An empty search is not proof
+ *      that it was not sent (the provider's search can lag), so it is looked up again on a widening schedule and held
+ *      for review after 24 hours, with the reason shown to staff. It is never re-sent automatically.
+ *
+ * Bounces: recordBounce takes one event the bounce webhook authenticated for a brand's own connection (its source decides
+ * the workspace) and hands it to 0162 ghq_email_bounce_record, which acts only on this workspace's own message, provider
+ * message id and recipient, and writes the email suppression that every later queue and claim reads.
  *
  * GHQ_STAFF_EMAIL=off (the default) hands nothing over: such messages stay visibly queued. 'stub' uses an in-memory
  * provider that reaches nobody. 'live' uses Postmark with the connection's own server token.
@@ -36,6 +45,7 @@ export const STAFF_EMAIL_TRANSPORT = 'postmark_connection';
 /** Postmark's default transactional stream: one-to-one email is not marketing and does not use the Broadcast stream. */
 export const STAFF_EMAIL_STREAM = 'outbound';
 const LEASE_SECONDS = 120, UNKNOWN_WAIT_SECONDS = 300, HOLD_WAIT_SECONDS = 900;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const RETRY_WAIT_SECONDS = [60, 300, 900, 3600, 14_400];
 
 /** GHQ_STAFF_EMAIL: anything but 'stub' or 'live' is off. */
@@ -88,7 +98,8 @@ type StubOutcome = 'accept' | 'reject' | 'transient' | 'unknown_sent' | 'unknown
 /**
  * Reaches nobody. Records every accepted message, so a test can count exactly how many would have gone. Scripted
  * outcomes: 'unknown_sent' is a timeout after the provider took the message (a later find returns it); 'unknown_lost'
- * a timeout before it did. deliveries maps a provider id to what status() reports.
+ * a timeout before it did. deliveries maps a provider id to what status() reports. indexDelay: how many searches for
+ * each accepted message come back empty before it shows (the provider's search lags behind what it accepted).
  */
 export class StubStaffEmailProvider implements StaffEmailProvider {
   readonly name = 'stub' as const;
@@ -96,6 +107,9 @@ export class StubStaffEmailProvider implements StaffEmailProvider {
   readonly calls: ProviderSend[] = [];
   readonly script: StubOutcome[] = [];
   readonly deliveries = new Map<string, ProviderStatus>();
+  readonly finds: string[] = [];
+  indexDelay = 0;
+  private readonly searched = new Map<string, number>();
   private sequence = 0;
   async send(input: ProviderSend): Promise<ProviderSendResult> {
     this.calls.push(input);
@@ -110,8 +124,12 @@ export class StubStaffEmailProvider implements StaffEmailProvider {
     return outcome === 'unknown_sent' ? { kind: 'unknown', detail: 'Stub provider: no answer.' } : { kind: 'accepted', providerMessageId };
   }
   async find(input: { token: string; stream: string; messageId: string }): Promise<ProviderFind> {
+    this.finds.push(input.messageId);
     const hit = this.accepted.find(m => m.messageId === input.messageId);
-    return hit ? { found: true, providerMessageId: hit.providerMessageId } : { found: false };
+    if (!hit) return { found: false };
+    const seen = this.searched.get(input.messageId) ?? 0;
+    this.searched.set(input.messageId, seen + 1);
+    return seen < this.indexDelay ? { found: false } : { found: true, providerMessageId: hit.providerMessageId };
   }
   async status(input: { token: string; providerMessageId: string }): Promise<ProviderStatus> {
     return this.deliveries.get(input.providerMessageId) ?? { state: 'pending' };
@@ -278,33 +296,17 @@ export class StaffEmailTransport implements StaffMessageTransport {
       throw error;
     }
     if (claim.outcome === 'failed') { this.log({ messageId, outcome: 'refused', code: claim.block_code }); return { status: 'failed', code: claim.block_code }; }
-    if (!['send', 'reconcile', 'reconcile_only'].includes(claim.outcome)) return { status: claim.outcome === 'done' ? 'settled' : claim.outcome, code: null };
+    if (claim.outcome === 'confirm') return this.confirm(workspaceId, messageId, context, claim);
+    if (claim.outcome !== 'send') return { status: claim.outcome === 'done' ? 'settled' : claim.outcome, code: null };
     const lease = claim.lease!, attempt = claim.attempt_no!;
     const settle = (result: string, details: Parameters<StaffEmailTransport['settle']>[4] = {}) => this.settle(context, messageId, lease, result, details);
     const hold = async (reason: string, detail: string): Promise<DispatchResult> => {
-      // A message that must first be looked up keeps its lease (as unknown) until the provider can be asked.
-      if (claim.outcome !== 'send') return { status: await settle('unknown', { code: reason, detail, wait: HOLD_WAIT_SECONDS }), code: reason };
       this.log({ messageId, outcome: 'held', code: reason });
       return { status: await settle('held', { code: reason, detail, wait: HOLD_WAIT_SECONDS }), code: reason };
     };
 
     if (!this.brandOf(workspaceId)) return hold('brand_not_enabled', 'Staff email is not switched on for this brand here.');
-    const { plan, config } = await this.plan(workspaceId);
-    const stream = STAFF_EMAIL_STREAM;
-    if (claim.outcome !== 'send') {
-      const token = plan.kind === 'connection' ? plan.token : lookupToken(config, this.input.vault, workspaceId);
-      if (!token) return hold('connection_unavailable', 'The brand email connection cannot be asked about the last attempt yet.');
-      const found = await provider.find({ token, stream, messageId });
-      if ('unavailable' in found) return hold('provider_unavailable', 'The provider could not be asked about the last attempt.');
-      if (found.found) {
-        for (let earlier = 1; earlier < attempt; earlier += 1) await this.input.protection.settle(workspaceId, `ghq:${messageId}:${earlier}`, true).catch(() => undefined);
-        this.log({ messageId, outcome: 'reconciled' });
-        return { status: await settle('reconciled', { providerMessageId: found.providerMessageId, detail: 'Found at the provider: it had been accepted.' }), code: null };
-      }
-      if (claim.outcome === 'reconcile_only') {
-        return { status: await settle('rejected', { code: claim.block_code!, detail: 'Not found at the provider, and re-checked before sending: refused.' }), code: claim.block_code };
-      }
-    }
+    const { plan } = await this.plan(workspaceId);
     if (plan.kind !== 'connection') return hold(plan.kind === 'hold' ? plan.reason : 'not_connected', 'The brand email connection is not sending now.');
     if (emailDomain(claim.from_address) !== emailDomain(plan.from)) {
       return hold('sender_not_on_connection', `The sender address is not on the connection's domain (${emailDomain(plan.from)}).`);
@@ -318,16 +320,69 @@ export class StaffEmailTransport implements StaffMessageTransport {
     try { reserved = await this.input.protection.reserve(workspaceId, key, plan.mode === 'live' ? 'live' : 'test'); }
     catch { return hold('protection_unavailable', 'Sender protection could not be asked.'); }
     if (reserved !== 'ok' && reserved !== 'replayed') return hold(code(reserved), 'Held by the brand email sending rules.');
-    const outcome = await provider.send({ token: plan.token, stream, messageId, workspaceId, from: claim.from_address!, fromName: claim.from_label!,
+    // The handover is committed before the provider is called: a crash after this point can never lead to a second send.
+    let handover: string;
+    try { handover = (await this.tx<{ value: string }>(context, 'SELECT app_private.ghq_email_dispatch_handover($1::uuid,$2::uuid) AS value', [messageId, lease]))[0]!.value; }
+    catch {
+      await this.input.protection.settle(workspaceId, key, false).catch(() => undefined);
+      return hold('staff_email_unavailable', 'The hand-over could not be recorded, so nothing was sent.');
+    }
+    if (handover !== 'ok') {
+      // Another dispatcher holds this message now, or the lease ran out: nothing is sent from here.
+      await this.input.protection.settle(workspaceId, key, false).catch(() => undefined);
+      this.log({ messageId, outcome: 'handover_stale' });
+      return { status: 'busy', code: 'lease_lost' };
+    }
+    const outcome = await provider.send({ token: plan.token, stream: STAFF_EMAIL_STREAM, messageId, workspaceId, from: claim.from_address!, fromName: claim.from_label!,
       replyTo: claim.from_address!, to, subject: claim.mail_subject ?? '(no subject)', body: claim.mail_body! })
       .catch((): ProviderSendResult => ({ kind: 'unknown', detail: 'The provider call failed unexpectedly.' }));
     this.log({ messageId, attempt, outcome: outcome.kind });
+    // The provider may have it: the reservation stays counted and the message is only looked up from now on.
     if (outcome.kind === 'unknown') return { status: await settle('unknown', { detail: outcome.detail, wait: UNKNOWN_WAIT_SECONDS }), code: 'outcome_unknown' };
     await this.input.protection.settle(workspaceId, key, outcome.kind === 'accepted').catch(() => undefined);
     if (outcome.kind === 'accepted') return { status: await settle('accepted', { providerMessageId: outcome.providerMessageId }), code: null };
     if (outcome.kind === 'rejected') return { status: await settle('rejected', { code: outcome.code, detail: outcome.detail }), code: outcome.code };
     const status = await settle('retry', { code: 'provider_busy', detail: outcome.detail, wait: backoff(attempt) });
     return { status, code: status === 'failed' ? 'gave_up' : 'retry_scheduled' };
+  }
+
+  /**
+   * A message the provider may already have: look it up, never send. Found: accepted (its reservation counted as sent).
+   * Not found, or the provider cannot be asked: still unconfirmed; 0162 decides when to look again and when to hold it
+   * for review. An empty answer is never taken as proof that it did not go.
+   */
+  private async confirm(workspaceId: string, messageId: string, context: DatabaseRequestContext, claim: Claim): Promise<DispatchResult> {
+    const provider = this.input.provider!;
+    const settle = (result: string, details: Parameters<StaffEmailTransport['settle']>[4] = {}) => this.settle(context, messageId, claim.lease!, result, details);
+    const notFound = async (why: string, detail: string): Promise<DispatchResult> => {
+      this.log({ messageId, outcome: 'unconfirmed', code: why });
+      return { status: await settle('not_found', { code: why, detail }), code: why };
+    };
+    const { plan, config } = await this.plan(workspaceId);
+    const token = plan.kind === 'connection' ? plan.token : lookupToken(config, this.input.vault, workspaceId);
+    if (!token) return notFound('connection_unavailable', 'The brand email connection cannot be asked about this message yet.');
+    const found = await provider.find({ token, stream: STAFF_EMAIL_STREAM, messageId }).catch((): ProviderFind => ({ unavailable: true }));
+    if ('unavailable' in found) return notFound('provider_unavailable', 'The provider could not be asked about this message.');
+    if (!found.found) return notFound('not_found', 'The provider\'s search does not show it yet. It may still have been sent, so it is not sent again.');
+    if (claim.attempt_no) await this.input.protection.settle(workspaceId, `ghq:${messageId}:${claim.attempt_no}`, true).catch(() => undefined);
+    this.log({ messageId, outcome: 'reconciled' });
+    return { status: await settle('reconciled', { providerMessageId: found.providerMessageId, detail: 'Found at the provider: it had been accepted.' }), code: null };
+  }
+
+  /**
+   * One bounce, spam complaint or provider unsubscribe that the bounce webhook authenticated for a brand's own connection.
+   * workspaceId is the authenticated source's workspace, never anything the event says. 0162 acts only when the event
+   * names this workspace's own message, provider message id and recipient: anything else changes nothing.
+   */
+  async recordBounce(input: { workspaceId: string; messageId: string; providerMessageId: string | null; email: string;
+      kind: 'hard_bounce' | 'soft_bounce' | 'spam_complaint' | 'unsubscribed'; eventId: string; at: number; detail?: string | null }): Promise<string> {
+    if (!UUID.test(input.messageId) || !UUID.test(input.workspaceId)) return 'not_found';
+    const context = workerDatabaseContext({ workspaceId: input.workspaceId, requestId: randomUUID() });
+    const rows = await this.tx<{ value: string }>(context, 'SELECT app_private.ghq_email_bounce_record($1::uuid,$2,$3,$4,$5,$6,$7) AS value',
+      [input.messageId, input.providerMessageId, input.email, input.kind, input.eventId, new Date(input.at).toISOString(), input.detail ?? null]);
+    const outcome = rows[0]!.value;
+    this.log({ messageId: input.messageId, outcome: `bounce_${outcome}`, kind: input.kind });
+    return outcome;
   }
 
   /** Delivery for one accepted message: delivered, bounced, or still pending. */

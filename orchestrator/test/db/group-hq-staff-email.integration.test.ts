@@ -1,19 +1,24 @@
 /**
- * One-to-one staff email for Key Properties UK (0161) on a disposable PostgreSQL with the real roles.
+ * One-to-one staff email for Key Properties UK (0161, 0162) on a disposable PostgreSQL with the real roles.
  *
  * Two synthetic members of staff email synthetic KPUK leads through the signed Group HQ CRM bridge. The KPUK workspace
  * gets a synthetic "Connect email" connection made by the real 0155-0157 functions (allowed by the founder, verified,
  * test passed, approved for live), so every send is reserved against its real caps and holds. The provider is the stub
  * (StubStaffEmailProvider): nothing reaches anyone. Proves: the staff member, the lead owner and the business sender are
  * kept apart; the sender must be on the connection's domain; brand scope; opt-outs at queue time and again at dispatch;
- * revocation and disabled senders re-checked at dispatch; owner pause holds; retries, unknown outcomes and concurrent
- * dispatch never send twice; rejected and bounced email shows as failed on the timeline; and sending off leaves the
- * message visibly queued.
+ * revocation and disabled senders re-checked at dispatch; owner pause holds; retries and concurrent dispatch never send
+ * twice; a message the provider may already have is only ever looked up (a lagging search, a lost answer held for review,
+ * a crash after the handover) and never sent again; rejected and bounced email shows as failed on the timeline; sending
+ * off leaves the message visibly queued; and an outbound bounce, through the real webhook, authenticated by KPUK's own
+ * connection, suppresses KPUK's contact so the next send is refused, while an unknown, mismatched or other-brand event
+ * suppresses nothing.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { Readable } from 'node:stream';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { openTestDatabase, ownerQuery, testDatabaseSkipReason } from './database-helper.js';
 import { loginRole } from './webinar-harness.js';
 import { GroupHqInboxCrmService, InboxCrmError, createInboxCrmRunner, type InboxCrmConfig } from '../../src/integrations/group-hq-crm/inbox.js';
@@ -21,6 +26,10 @@ import { createStaffCrmRunner } from '../../src/integrations/group-hq-crm/staff.
 import { StaffEmailTransport, StubStaffEmailProvider } from '../../src/integrations/group-hq-crm/staff-email.js';
 import { databaseEligibility, EMAIL_TERMS_VERSION, EmailConnectionVault, PgEmailConnectAllowlist, PgEmailConnectionStore } from '../../src/email-connections/index.js';
 import { PgEmailProtectionStore } from '../../src/email-protection/index.js';
+import { connectionSourceKey } from '../../src/email-connections/config.js';
+import { createPostmarkBounceWebhook, EmailBounceService } from '../../src/email-bounces/index.js';
+import { withTransaction } from '../../src/db/transaction.js';
+import { workerDatabaseContext } from '../../src/db/rls.js';
 
 const hash = (token: string) => createHash('sha256').update(token).digest();
 const DOMAIN = 'kpuk-proof.example.com';
@@ -100,7 +109,7 @@ test('KPUK staff email: attribution, approved sender, brand scope, opt-outs, ret
         e => e instanceof InboxCrmError && e.status === status && (code === undefined || e.code === code));
       const key = () => `k-${randomUUID()}`;
       const row = async (id: string) => (await ownerQuery<Record<string, any>>(admin, 'SELECT * FROM app_private.ghq_crm_messages WHERE id=$1', [id]))[0]!;
-      const makeDue = (id: string) => ownerQuery(admin, `UPDATE app_private.ghq_crm_messages SET next_attempt_at=CASE WHEN status='queued' THEN clock_timestamp()-interval '1 second' END,
+      const makeDue = (id: string) => ownerQuery(admin, `UPDATE app_private.ghq_crm_messages SET next_attempt_at=CASE WHEN status IN ('queued','unconfirmed') THEN clock_timestamp()-interval '1 second' END,
         lease_expires_at=CASE WHEN status='dispatching' THEN clock_timestamp()-interval '1 second' END,
         accepted_at=CASE WHEN status='provider_accepted' THEN clock_timestamp()-interval '5 minutes' ELSE accepted_at END WHERE id=$1`, [id]);
       const sentTo = (address: string) => stub.calls.filter(c => c.to === address).length;
@@ -115,7 +124,8 @@ test('KPUK staff email: attribution, approved sender, brand scope, opt-outs, ret
       };
       const l1 = await lead(kp, 'lead1'), l2 = await lead(kp, 'lead2'), l3 = await lead(kp, 'lead3'), l4 = await lead(kp, 'lead4'),
         l5 = await lead(kp, 'lead5'), l6 = await lead(kp, 'lead6'), l7 = await lead(kp, 'lead7'), l8 = await lead(kp, 'lead8'),
-        l9 = await lead(kp, 'lead9'), l10 = await lead(kp, 'lead10');
+        l9 = await lead(kp, 'lead9'), l10 = await lead(kp, 'lead10'), l11 = await lead(kp, 'lead11'), l12 = await lead(kp, 'lead12'),
+        l13 = await lead(kp, 'lead13');
       const pLead = await lead(piuk, 'piuk-lead');
 
       // Access: Alice and Bob on KPUK; only Alice on Prop Invest UK.
@@ -249,22 +259,60 @@ test('KPUK staff email: attribution, approved sender, brand scope, opt-outs, ret
       assert.deepEqual([(await row(retried.messageId)).status, (await row(retried.messageId)).attempts], ['provider_accepted', 2]);
       assert.equal(stub.accepted.filter(m => m.to === l7.address).length, 1);
 
-      // 8. No answer after the provider took it: never sent again; found by its id on the next sweep.
+      // 8. The provider may already have it: looked up, never sent again.
+      // 8a. No answer after the provider took it, and its search lags: two empty searches, then found. One provider call.
       stub.script.push('unknown_sent');
+      stub.indexDelay = 2;
       const unknown = await as(alice, 'kp', 'staffSend', { contactId: l8.id, pointId: l8.point, senderId: hello, body: 'Timed out', commandKey: key() });
-      assert.deepEqual([unknown.status, unknown.code], ['dispatching', 'outcome_unknown']);
-      assert.equal((await email.sweep(kp)).dispatched, 0, 'the lease is kept while the answer may still come');
+      assert.deepEqual([unknown.status, unknown.code], ['unconfirmed', 'outcome_unknown']);
+      assert.equal((await row(unknown.messageId)).hold_reason, 'confirming');
+      assert.equal((await email.sweep(kp)).dispatched, 0, 'not looked up before its time');
+      for (const look of [1, 2]) {
+        await makeDue(unknown.messageId);
+        await email.sweep(kp);
+        const waitingRow = await row(unknown.messageId);
+        assert.deepEqual([waitingRow.status, waitingRow.hold_reason, waitingRow.lookups], ['unconfirmed', 'confirming', look], `empty search ${look}: still unconfirmed`);
+        assert.ok(new Date(waitingRow.next_attempt_at).getTime() > Date.now() + 60_000, 'looked up again later, not straight away');
+      }
       await makeDue(unknown.messageId);
       await email.sweep(kp);
       assert.equal((await row(unknown.messageId)).status, 'provider_accepted');
-      assert.equal(sentTo(l8.address), 1, 'reconciled, not sent twice');
-      // No answer and the provider never took it: looked up, not found, sent once more.
+      assert.equal(sentTo(l8.address), 1, 'found after the search caught up: one provider call in all');
+      stub.indexDelay = 0;
+      // 8b. No answer and the provider never took it: still never sent again. After 24 hours it is held for review,
+      // shown to staff, and still looked up.
       stub.script.push('unknown_lost');
       const lost = await as(alice, 'kp', 'staffSend', { contactId: l9.id, pointId: l9.point, senderId: hello, body: 'Lost', commandKey: key() });
+      assert.equal(lost.status, 'unconfirmed');
+      for (let look = 0; look < 3; look += 1) { await makeDue(lost.messageId); await email.sweep(kp); }
+      assert.deepEqual([(await row(lost.messageId)).status, (await row(lost.messageId)).hold_reason], ['unconfirmed', 'confirming']);
+      await ownerQuery(admin, "UPDATE app_private.ghq_crm_messages SET unconfirmed_since=clock_timestamp()-interval '25 hours' WHERE id=$1", [lost.messageId]);
       await makeDue(lost.messageId);
       await email.sweep(kp);
-      assert.equal((await row(lost.messageId)).status, 'provider_accepted');
-      assert.deepEqual([sentTo(l9.address), stub.accepted.filter(m => m.to === l9.address).length], [2, 1]);
+      const review = await row(lost.messageId);
+      assert.deepEqual([review.status, review.hold_reason], ['unconfirmed', 'needs_review']);
+      assert.ok(new Date(review.next_attempt_at).getTime() > Date.now() + 5 * 3_600_000, 'still looked up, every 6 hours');
+      assert.deepEqual([sentTo(l9.address), stub.accepted.filter(m => m.to === l9.address).length], [1, 0], 'one provider call, never a second');
+      const lostView = (await as(alice, 'kp', 'staffLead', { contactId: l9.id })).timeline.find((t: any) => t.type === 'crm.message.queued');
+      assert.deepEqual([lostView.delivery.status, lostView.delivery.holdReason], ['unconfirmed', 'needs_review']);
+      assert.deepEqual(lostView.delivery.events.map((e: any) => [e.kind, e.code]), [['outcome_unknown', null], ['looked_up', 'not_found'], ['review_needed', 'not_found']]);
+      // 8c. A dispatcher that stops after recording the handover (the provider may have been called): when its lease runs
+      // out the message is only looked up. One that stops BEFORE the handover never reached the provider: sent once.
+      const claimAs = async (messageId: string, handover: boolean) => withTransaction(command, workerDatabaseContext({ workspaceId: kp, requestId: randomUUID() }), async tx => {
+        const claimed = (await tx.query("SELECT * FROM app_private.ghq_email_dispatch_claim($1::uuid, 60)", [messageId])).rows[0];
+        assert.equal(claimed.outcome, 'send');
+        if (handover) assert.equal((await tx.query('SELECT app_private.ghq_email_dispatch_handover($1::uuid,$2::uuid) AS v', [messageId, claimed.lease])).rows[0].v, 'ok');
+      });
+      const crashedAfter = await call(offService, alice, 'kp', 'staffSend', { contactId: l12.id, pointId: l12.point, senderId: hello, body: 'Crash after handover', commandKey: key() });
+      await claimAs(crashedAfter.messageId, true);
+      await makeDue(crashedAfter.messageId);
+      await email.sweep(kp);
+      assert.deepEqual([(await row(crashedAfter.messageId)).status, sentTo(l12.address)], ['unconfirmed', 0], 'never sent after a handover without an answer');
+      const crashedBefore = await call(offService, alice, 'kp', 'staffSend', { contactId: l13.id, pointId: l13.point, senderId: hello, body: 'Crash before handover', commandKey: key() });
+      await claimAs(crashedBefore.messageId, false);
+      await makeDue(crashedBefore.messageId);
+      await email.sweep(kp);
+      assert.deepEqual([(await row(crashedBefore.messageId)).status, (await row(crashedBefore.messageId)).attempts, sentTo(l13.address)], ['provider_accepted', 2, 1]);
       // Two dispatchers at once on one queued message: one hand-over.
       const raced = await call(offService, bob, 'kp', 'staffSend', { contactId: l9.id, pointId: l9.point, senderId: hello, body: 'Raced', commandKey: key() });
       const before = stub.calls.length;
@@ -288,7 +336,99 @@ test('KPUK staff email: attribution, approved sender, brand scope, opt-outs, ret
       const retriedView = (await as(alice, 'kp', 'staffLead', { contactId: l7.id })).timeline.find((t: any) => t.type === 'crm.message.queued');
       assert.deepEqual(retriedView.delivery.events.map((e: any) => [e.kind, e.attempt]), [['retry_scheduled', 1], ['provider_accepted', 2]]);
       const unknownView = (await as(alice, 'kp', 'staffLead', { contactId: l8.id })).timeline.find((t: any) => t.type === 'crm.message.queued');
-      assert.deepEqual(unknownView.delivery.events.map((e: any) => e.kind), ['outcome_unknown', 'claimed', 'reconciled']);
+      assert.deepEqual(unknownView.delivery.events.map((e: any) => [e.kind, e.code]), [['outcome_unknown', null], ['looked_up', 'not_found'], ['reconciled', null]]);
+
+      // 10. Outbound bounces through the real Postmark webhook. Each brand's stored connection is its own source: its own
+      // address, secret and server. KPUK's source decides the workspace; the event's ghq_message_id only names a message.
+      const kpSecret = `whsec-${kp.slice(0, 8)}-0123456789-abcdef`, piukSecret = `whsec-${piuk.slice(0, 8)}-other-brand-0123456789`;
+      const bounces = new EmailBounceService({ config: { sources: [], blockers: [] } });
+      bounces.upsertSource({ key: connectionSourceKey(kp), workspaceId: kp, token: null, webhookSecret: kpSecret, serverId: '9100', streams: new Map([['broadcast', 'marketing']]), connection: true });
+      bounces.upsertSource({ key: connectionSourceKey(piuk), workspaceId: piuk, token: null, webhookSecret: piukSecret, serverId: '9200', streams: new Map([['broadcast', 'marketing']]), connection: true });
+      const counted: string[] = [];
+      bounces.setCounter(async input => { counted.push(`${input.workspaceId}:${input.kind}:${input.key}`); });
+      bounces.setStaffBounces({ stream: 'outbound', record: input => email.recordBounce(input) });
+      const webhook = createPostmarkBounceWebhook({ service: bounces });
+      const post = async (workspace: string, secret: string, body: Record<string, unknown>) => {
+        const sourceKey = connectionSourceKey(workspace), captured = { status: 0, body: {} as Record<string, any> };
+        const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method: 'POST', url: `/api/provider-webhooks/postmark/${sourceKey}`,
+          headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(`${sourceKey}:${secret}`).toString('base64')}` },
+          socket: { remoteAddress: '10.0.0.9' } }) as unknown as IncomingMessage;
+        const res = { writeHead(status: number) { captured.status = status; }, end(text = '') { captured.body = text ? JSON.parse(text) : {}; } } as unknown as ServerResponse;
+        await webhook.handle(req, res, new URL(req.url!, 'https://app.example.test'));
+        return captured;
+      };
+      let bounceId = 7000;
+      const bounceEvent = (over: Record<string, unknown>) => ({ RecordType: 'Bounce', MessageStream: 'outbound', ID: ++bounceId, Type: 'HardBounce', Inactive: true,
+        BouncedAt: new Date().toISOString(), ServerID: 9100, ...over });
+      const suppressions = async (workspace: string, address: string) => (await ownerQuery<{ n: number }>(admin, `SELECT count(*)::int AS n
+        FROM app.communication_suppression_events s JOIN app.contact_points p ON p.workspace_id=s.workspace_id AND p.id=s.contact_point_id
+        WHERE s.workspace_id=$1 AND lower(p.value)=lower($2) AND s.channel='email' AND s.state='suppressed'`, [workspace, address]))[0]!.n;
+      // The same address as a Prop Invest UK contact (one workspace holds an address once).
+      const piukTwin = randomUUID(), piukTwinPoint = randomUUID();
+      await ownerQuery(admin, "INSERT INTO app.contacts(id,workspace_id,display_name,source) VALUES($1,$2,'Synthetic other brand','proof')", [piukTwin, piuk]);
+      await ownerQuery(admin, "INSERT INTO app.contact_points(id,workspace_id,contact_id,kind,value,normalized_value,is_primary) VALUES($1,$2,$3,'email',$4,$4,true)",
+        [piukTwinPoint, piuk, piukTwin, l11.address]);
+
+      const toBounce = await as(alice, 'kp', 'staffSend', { contactId: l11.id, pointId: l11.point, senderId: hello, subject: 'Viewing', body: 'Will bounce', commandKey: key() });
+      assert.equal(toBounce.status, 'provider_accepted');
+      const providerId = (await row(toBounce.messageId)).provider_message_id as string;
+      // Queued before the bounce arrives (sending off), to be re-checked at dispatch.
+      const queuedBefore = await call(offService, bob, 'kp', 'staffSend', { contactId: l11.id, pointId: l11.point, senderId: hello, body: 'Queued before the bounce', commandKey: key() });
+      const genuine = { Email: l11.address, MessageID: providerId, Metadata: { ghq_message_id: toBounce.messageId } };
+
+      // Not trusted: a wrong secret, another server, another brand's connection naming KPUK's message, an unknown message,
+      // no message id, a message id with another provider id or another recipient. None of them suppresses anyone.
+      assert.equal((await post(kp, piukSecret, bounceEvent(genuine))).status, 401);
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, ServerID: 1 }))).body.outcome, 'ignored');
+      const crossEvent = bounceEvent({ ...genuine, ServerID: 9200 });
+      const crossBrand = await post(piuk, piukSecret, crossEvent);
+      assert.deepEqual([crossBrand.status, crossBrand.body.staff], [200, 'not_found'], 'PIUK\'s connection cannot reach a KPUK message');
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, Metadata: { ghq_message_id: randomUUID() } }))).body.staff, 'not_found');
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, Metadata: { ghq_message_id: piukSend.messageId } }))).body.staff, 'not_found',
+        'a Prop Invest UK message id on KPUK\'s connection');
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, Metadata: {} }))).body.outcome, 'ignored');
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, MessageID: 'other-provider-id' }))).body.staff, 'mismatch');
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, Email: l10.address }))).body.staff, 'mismatch');
+      // A message that never reached the provider (refused at dispatch) cannot bounce.
+      assert.equal((await post(kp, kpSecret, bounceEvent({ ...genuine, Email: l4.address, Metadata: { ghq_message_id: waiting.messageId } }))).body.staff, 'not_found');
+      assert.deepEqual([await suppressions(kp, l11.address), await suppressions(piuk, l11.address), (await row(toBounce.messageId)).status],
+        [0, 0, 'provider_accepted'], 'nothing was suppressed by an untrusted event');
+
+      // The verified bounce: KPUK's own connection, KPUK's message, its provider id and recipient.
+      const verified = bounceEvent(genuine);
+      const applied = await post(kp, kpSecret, verified);
+      assert.deepEqual([applied.status, applied.body.outcome, applied.body.staff], [200, 'hard_bounce', 'recorded']);
+      assert.equal((await post(kp, kpSecret, verified)).body.staff, 'replayed', 'Postmark\'s retry changes nothing');
+      assert.deepEqual([(await row(toBounce.messageId)).status, (await row(toBounce.messageId)).failure_code], ['failed', 'hard_bounce']);
+      assert.deepEqual([await suppressions(kp, l11.address), await suppressions(piuk, l11.address)], [1, 0],
+        'the KPUK contact is stopped; the other brand\'s contact with the same address is not');
+      assert.ok(counted.includes(`${kp}:hard_bounce:bounce:${verified.ID}`), 'counted for KPUK\'s sender protection');
+      // PIUK's own server reporting a bounce counts for PIUK's own sender protection only, never for KPUK's.
+      assert.ok(!counted.includes(`${kp}:hard_bounce:bounce:${crossEvent.ID}`) && counted.includes(`${piuk}:hard_bounce:bounce:${crossEvent.ID}`));
+      // The next send respects the bounce: refused when queueing, and a message queued before it fails at dispatch.
+      await refused(as(alice, 'kp', 'staffSend', { contactId: l11.id, pointId: l11.point, senderId: hello, body: 'Again', commandKey: key() }), 409, 'email_bounced');
+      assert.deepEqual(await email.dispatch(kp, queuedBefore.messageId), { status: 'failed', code: 'email_bounced' });
+      assert.equal(sentTo(l11.address), 1, 'one send before the bounce, none after');
+      // The other brand's contact with the same address can still be written to (Prop Invest UK is held only because its
+      // staff email is not switched on here, never because of KPUK's bounce).
+      const otherBrand = await as(alice, 'piuk', 'staffSend', { contactId: piukTwin, pointId: piukTwinPoint, senderId: piukSender, body: 'Other brand', commandKey: key() });
+      assert.deepEqual([otherBrand.status, otherBrand.code], ['queued', 'brand_not_enabled']);
+      // On the timeline: who sent it, from which sender, and that it bounced.
+      const l11Items = (await as(bob, 'kp', 'staffLead', { contactId: l11.id })).timeline.filter((t: any) => t.type === 'crm.message.queued');
+      const bouncedItem = l11Items.find((t: any) => t.delivery?.messageId === toBounce.messageId);
+      assert.deepEqual([bouncedItem.actor.name, bouncedItem.sender.address, bouncedItem.delivery.status, bouncedItem.delivery.failureCode],
+        ['Alice Staff', `hello@${DOMAIN}`, 'failed', 'hard_bounce']);
+      const refusedItem = l11Items.find((t: any) => t.delivery?.messageId === queuedBefore.messageId);
+      assert.deepEqual([refusedItem.actor.name, refusedItem.delivery.status, refusedItem.delivery.failureCode], ['Bob Staff', 'failed', 'email_bounced']);
+      assert.deepEqual(bouncedItem.delivery.events.map((e: any) => e.kind), ['provider_accepted', 'bounced']);
+      // A spam complaint on a delivered message stops that contact too (as an opt-out), without failing the message.
+      const complained = await as(bob, 'kp', 'staffSend', { contactId: l13.id, pointId: l13.point, senderId: hello, body: 'Complained about', commandKey: key() });
+      const complaint = await post(kp, kpSecret, { RecordType: 'SpamComplaint', MessageStream: 'outbound', ID: ++bounceId, Type: 'SpamComplaint',
+        Email: l13.address, BouncedAt: new Date().toISOString(), ServerID: 9100, MessageID: (await row(complained.messageId)).provider_message_id,
+        Metadata: { ghq_message_id: complained.messageId } });
+      assert.equal(complaint.body.staff, 'recorded');
+      assert.equal((await row(complained.messageId)).status, 'provider_accepted');
+      await refused(as(alice, 'kp', 'staffSend', { contactId: l13.id, pointId: l13.point, senderId: hello, body: 'After complaint', commandKey: key() }), 409, 'opted_out');
 
       // Every hand-over was reserved against KPUK's caps: accepted ones count, refused ones are released.
       const reservations = await ownerQuery<{ state: string; n: number }>(admin, `SELECT state, count(*)::int AS n FROM app_private.email_send_events
