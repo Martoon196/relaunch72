@@ -1003,6 +1003,7 @@ async function main(): Promise<void> {
     groupHqCrm: postgresPortal?.groupHqCrm,
     groupHqInboxCrm: postgresPortal?.groupHqInboxCrm,
     kpukBriefIntake: postgresPortal?.kpukBriefIntake,
+    kpukPreferenceIntake: postgresPortal?.kpukPreferenceIntake,
     wordPressLeadIntake: postgresPortal?.wordPressLeadIntake,
     groupHqWebinars: postgresPortal?.groupHqWebinars,
     ppFollowupUnsubscribe: postgresPortal?.ppFollowup ? { secret: cfg.sessionSecret, unsubscriber: postgresPortal.ppFollowup.unsubscriber } : undefined,
