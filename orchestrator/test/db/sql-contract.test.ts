@@ -11,6 +11,7 @@ import { EMAIL_ALLOWLIST_CHECKSUM, EMAIL_ALLOWLIST_MIGRATION } from '../../src/d
 import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-schema.js';
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
+import { KPUK_PREFERENCE_CHECKSUM, KPUK_PREFERENCE_MIGRATION } from '../../src/db/kpuk-preference-schema.js';
 import assert from 'node:assert/strict';
 import { CREATIVE_STUDIO_CHECKSUM } from '../../src/db/creative-studio-schema.js';
 import { createHash } from 'node:crypto';
@@ -178,6 +179,7 @@ const migration157Url = new URL('../../src/db/migrations/0157_email_connect_allo
 const migration158Url = new URL('../../src/db/migrations/0158_affiliate_studio.sql', import.meta.url);
 const migration159Url = new URL('../../src/db/migrations/0159_mhp_book_crm.sql', import.meta.url);
 const migration160Url = new URL('../../src/db/migrations/0160_group_hq_staff_crm.sql', import.meta.url);
+const migration161Url = new URL('../../src/db/migrations/0161_kpuk_marketing_preferences.sql', import.meta.url);
 
 /** Frozen on the completed run; the 131-compatible bridge admits exactly this applied row. */
 const SEO_BLOG_SOCIAL_PROMOTION_CHECKSUM = '6a413abf1e1f04c7ce7cfa181c2ee6c7ced7b0155fcc2c4106ff860c98fa03cb';
@@ -777,6 +779,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     { filename: AFFILIATE_MIGRATION, version: 158 },
     { filename: MHP_BOOK_CRM_MIGRATION, version: 159 },
     { filename: GROUP_HQ_STAFF_MIGRATION, version: 160 },
+    { filename: KPUK_PREFERENCE_MIGRATION, version: 161 },
   ]);
   const sources = [
     (await readFile(migration7Url, 'utf8')).replace(/\r\n?/g, '\n'),
@@ -933,6 +936,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     (await readFile(migration158Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration159Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n'),
+    (await readFile(migration161Url, 'utf8')).replace(/\r\n?/g, '\n'),
   ];
   // A source list shorter than the discovered tail would hash `undefined` and
   // pass nothing; make the pairing itself an assertion.
@@ -961,6 +965,7 @@ test('bundled migration discovery orders and checksums through source refresh re
   assert.equal(tail.find(m=>m.version===158)?.checksum, AFFILIATE_CHECKSUM);
   assert.equal(tail.find(m=>m.version===159)?.checksum, MHP_BOOK_CRM_CHECKSUM);
   assert.equal(tail.find(m=>m.version===160)?.checksum, GROUP_HQ_STAFF_CHECKSUM);
+  assert.equal(tail.find(m=>m.version===161)?.checksum, KPUK_PREFERENCE_CHECKSUM);
   for (const [index, migration] of tail.entries()) {
     assert.equal(migration!.checksum, createHash('sha256').update(sources[index]!, 'utf8').digest('hex'));
   }
@@ -2118,4 +2123,29 @@ test('0160 named staff: additive, definer-only, test transport only, and opt-out
   const queue = sql.slice(sql.indexOf('CREATE FUNCTION app_private.ghq_message_queue'), sql.indexOf('CREATE FUNCTION app_private.ghq_message_settle_test'));
   assert.ok(queue.indexOf("ghq:sender_mismatch") < queue.indexOf('ghq_point_blocked(p_point_id, v_sender.channel)'));
   assert.ok(queue.indexOf('ghq_point_blocked(p_point_id, v_sender.channel)') < queue.indexOf('INSERT INTO app.activities'));
+});
+
+test('0161 KPUK preferences: additive, definer-only, its own register, never the shared opt-out ledgers or a lead', async () => {
+  const raw = (await readFile(migration161Url, 'utf8')).replace(/\r\n?/g, '\n');
+  const sql = normalise(raw);
+  assert.equal(createHash('sha256').update(raw, 'utf8').digest('hex'), KPUK_PREFERENCE_CHECKSUM);
+  assert.doesNotMatch(sql, /\b(DROP|TRUNCATE|DELETE FROM|ALTER TABLE app\.|ALTER FUNCTION|ALTER POLICY)/i, 'nothing existing is dropped, deleted or altered');
+  const definers = (sql.match(/SECURITY DEFINER/g) ?? []).length;
+  assert.equal(definers, 2);
+  assert.equal((sql.match(/SECURITY DEFINER SET search_path=pg_catalog/g) ?? []).length, definers);
+  // Code only (comments removed): no write to a shared CRM table, and no read of the ledgers ghq_point_blocked uses.
+  const code = raw.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+  assert.doesNotMatch(code, /(INSERT INTO|UPDATE|DELETE FROM)\s+app\./i, 'no contact, point, lead, task, activity, consent or suppression is written');
+  assert.doesNotMatch(code, /communication_(suppression|consent)_events|email_address_blocks|consent_status/u, 'the shared opt-out ledgers are not touched');
+  assert.doesNotMatch(code, /GRANT [^;]*(INSERT|UPDATE|DELETE)[^;]* ON app\./u, 'the definer gains no write on a shared table');
+  assert.match(code, /GRANT SELECT \(id, workspace_id, kind, normalized_value, deleted_at, created_at\) ON app\.contact_points TO r72_kpuk_preference_definer/);
+  assert.doesNotMatch(code, /GRANT [^;]*DELETE[^;]* ON app_private\.kpuk_/u, 'no row of the register is ever deleted');
+  // Ordered per investor; a pause never lowers an unsubscribe; replay and conflict are decided before anything changes.
+  const apply = sql.slice(sql.indexOf('CREATE FUNCTION app_private.kpuk_preference_apply'), sql.indexOf('CREATE FUNCTION app_private.kpuk_marketing_blocked'));
+  assert.match(apply, /IF FOUND AND p_sequence<=v_cursor\.last_sequence THEN v_outcome := 'stale';/);
+  assert.match(apply, /ELSIF v_pref\.state='unsubscribed' AND p_state='paused' THEN/);
+  assert.ok(apply.indexOf("kpuk:event_conflict") < apply.indexOf('kpuk_preference_cursors c WHERE'));
+  // Only marketing can be blocked.
+  assert.match(sql, /IF p_purpose<>'marketing' THEN RETURN jsonb_build_object\('blocked', false\); END IF;/);
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.kpuk_preference_apply\(uuid,bytea,integer,bigint,text,text,text,timestamptz\) TO r72_crm_command;/);
 });

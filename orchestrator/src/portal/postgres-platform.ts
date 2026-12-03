@@ -38,6 +38,7 @@ import { createGroupHqInboxCrmMount, createInboxCrmRunner, loadInboxCrmConfig, t
 import { RecordingTestTransport } from '../integrations/group-hq-crm/staff.js';
 import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/leadrelay/crm-feed.js';
 import { createKpukBriefIntake, loadKpukBriefIntakeConfig, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
+import { createKpukPreferenceIntake, loadKpukPreferenceIntakeConfig, type KpukPreferenceIntake } from '../integrations/kpuk-preferences/intake.js';
 import { createPgCrmTransactionRunner } from '../crm-pg/repository.js';
 import { createWordPressLeadIntake, loadWordPressLeadConfig, type WordPressLeadIntake } from '../integrations/wordpress-leads/intake.js';
 import { createGroupHqWebinarsReadMount } from '../integrations/group-hq-crm/webinars.js';
@@ -220,6 +221,7 @@ export interface PgPortalPlatform {
   groupHqCrm?: ReturnType<typeof createGroupHqCrmReadMount>;
   groupHqInboxCrm?: ReturnType<typeof createGroupHqInboxCrmMount>;
   kpukBriefIntake?: KpukBriefIntake;
+  kpukPreferenceIntake?: KpukPreferenceIntake;
   wordPressLeadIntake?: WordPressLeadIntake;
   /** LeadRelay enquiries and call results copied into the brand CRM (started by the server; inert unless enabled). */
   leadrelayFeed?: LeadRelayCrmFeed;
@@ -1563,6 +1565,14 @@ export async function buildPgPortalPlatform(
     } catch {
       console.warn('KPUK Investor Brief intake configuration is incomplete or invalid.');
     }
+    // KPUK portal unsubscribe/pause events (0161): off unless both R72_KPUK_PREFERENCE_* variables are set.
+    let kpukPreferenceIntake: KpukPreferenceIntake | undefined;
+    try {
+      const kpukPreferenceConfig = loadKpukPreferenceIntakeConfig(env, inboxConfig);
+      if (kpukPreferenceConfig) kpukPreferenceIntake = createKpukPreferenceIntake(kpukPreferenceConfig, createPgCrmTransactionRunner(commandPool));
+    } catch {
+      console.warn('KPUK preference intake configuration is incomplete or invalid; preference events are refused.');
+    }
     let wordPressLeadIntake: WordPressLeadIntake | undefined;
     try {
       const wordPressLeadConfig = loadWordPressLeadConfig(env, inboxConfig);
@@ -1628,6 +1638,7 @@ export async function buildPgPortalPlatform(
       groupHqCrm,
       groupHqInboxCrm,
       kpukBriefIntake,
+      kpukPreferenceIntake,
       wordPressLeadIntake,
       leadrelayFeed,
       groupHqWebinars,
