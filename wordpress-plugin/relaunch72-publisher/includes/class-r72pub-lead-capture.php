@@ -15,6 +15,7 @@ class R72Pub_Lead_Capture {
 
 	public static function init() {
 		add_action( 'tcb_api_form_submit', array( __CLASS__, 'capture' ), 10, 1 );
+		add_action( 'wp_enqueue_scripts', array( __CLASS__, 'enqueue_phone_format' ) );
 		add_action( self::CRON, array( __CLASS__, 'deliver' ) );
 		add_filter( 'cron_schedules', array( __CLASS__, 'schedules' ) );
 		add_action( 'init', array( __CLASS__, 'schedule' ) );
@@ -23,8 +24,27 @@ class R72Pub_Lead_Capture {
 	public static function settings() {
 		return wp_parse_args( get_option( self::OPTION, array() ), array(
 			'enabled' => false, 'form_path' => '', 'form_id' => '', 'email_path' => '',
-			'name_path' => '', 'phone_path' => '', 'pilot_email' => '',
+			'name_path' => '', 'phone_path' => '', 'pilot_email' => '', 'phone_format_element' => '',
 		) );
+	}
+
+	/** The DOM element ID and flat input name identify the public Thrive field. */
+	private static function valid_phone_format( $element, $field ) {
+		return is_string( $element ) && 1 === preg_match( '/^[a-zA-Z][a-zA-Z0-9_-]{0,99}$/D', $element )
+			&& is_string( $field ) && 1 === preg_match( '/^[a-zA-Z0-9_-]{1,120}$/D', $field );
+	}
+
+	public static function enqueue_phone_format() {
+		$settings = self::settings();
+		if ( ! self::valid_phone_format( $settings['phone_format_element'], $settings['phone_path'] ) ) {
+			return;
+		}
+		$handle = 'r72pub-thrive-phone-format';
+		wp_enqueue_script( $handle, plugins_url( 'assets/thrive-phone-format.js', R72PUB_FILE ), array(), R72PUB_VERSION, true );
+		wp_add_inline_script( $handle, 'window.r72pubPhoneFormat = ' . wp_json_encode( array(
+			'elementId' => $settings['phone_format_element'],
+			'fieldName' => $settings['phone_path'],
+		) ) . ';', 'before' );
 	}
 
 	private static function valid_path( $path ) {
@@ -71,8 +91,10 @@ class R72Pub_Lead_Capture {
 
 	/** Definition and queue preparation happen only on an explicit admin save. */
 	public static function save( array $settings, $secret ) {
+		$phone_format_element = $settings['phone_format_element'] ?? '';
 		if ( ( '' !== $settings['form_id'] && ! preg_match( '/^[a-zA-Z0-9_-]{1,100}$/D', $settings['form_id'] ) )
-			|| ( '' !== $settings['pilot_email'] && ! is_email( $settings['pilot_email'] ) ) ) {
+			|| ( '' !== $settings['pilot_email'] && ! is_email( $settings['pilot_email'] ) )
+			|| ( '' !== $phone_format_element && ! self::valid_phone_format( $phone_format_element, $settings['phone_path'] ) ) ) {
 			return false;
 		}
 		foreach ( array( 'form_path', 'email_path', 'name_path', 'phone_path' ) as $key ) {

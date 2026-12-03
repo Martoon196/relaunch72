@@ -50,3 +50,19 @@ test('captures just the mapped Thrive enquiry before delivery and retains it unt
   }
   assert.deepEqual((await action({ delivery: 'accepted' })).requests, []);
 });
+
+test('the public formatter is opt-in and its settings contain no pilot address or signing key', async () => {
+  const settings = { enabled: false, form_path: 'form_identifier', form_id: 'mentoring-1', email_path: 'email',
+    name_path: 'name', phone_path: 'mapping_text_591', pilot_email: 'pilot@example.test', phone_format_element: 'lg-mentoring' };
+  const html = async () => (await fetch(url)).text();
+  assert.doesNotMatch(await html(), /thrive-phone-format\.js/);
+  assert.equal((await action({ settings: { ...settings, phone_path: 'payload.phone' } })).saved, false);
+  assert.equal((await action({ settings })).saved, true);
+  const formattedPage = await html();
+  assert.match(formattedPage, /thrive-phone-format\.js/);
+  assert.match(formattedPage, /window\.r72pubPhoneFormat = \{"elementId":"lg-mentoring","fieldName":"mapping_text_591"\}/);
+  assert.ok(!formattedPage.includes(settings.pilot_email));
+  assert.ok(!formattedPage.includes(key));
+  assert.equal((await action({ settings: { ...settings, phone_format_element: '' } })).saved, true);
+  assert.doesNotMatch(await html(), /thrive-phone-format\.js/);
+});
