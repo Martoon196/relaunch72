@@ -22,7 +22,7 @@ const files = [];
   for (const name of readdirSync(dir).sort()) {
     const full = join(dir, name);
     if (statSync(full).isDirectory()) walk(full);
-    else if (/\.(php|txt)$/.test(name)) files.push(full);
+    else if (/\.(php|txt|js)$/.test(name)) files.push(full);
   }
 })(pluginDir);
 
