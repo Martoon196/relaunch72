@@ -295,6 +295,14 @@ test('KPUK staff desk on existing CRM contacts with outbound messaging off: acce
       const all = (await call(alice, 'kp', 'staffQueue')).leads.map((l: any) => l.id);
       assert.ok(all.includes(landlord) && all.includes(tenant) && !all.includes(piukLead));
       assert.deepEqual((await call(bob, 'kp', 'staffQueue', { view: 'unassigned' })).leads.map((l: any) => l.id), [tenant]);
+      const board = await call(alice, 'kp', 'staffPipeline');
+      assert.equal(board.pipelineId, pipeline.kp);
+      assert.deepEqual(board.stages.map((s: any) => s.id), [stage.enquiry, stage.viewing, stage.offer, stage.let]);
+      assert.deepEqual(board.cards.map((c: any) => [c.id, c.contactId, c.stageId]), [[deal, landlord, stage.enquiry]]);
+      assert.equal(board.cards[0].nextTask.title, 'Send the landlord pack');
+      assert.deepEqual((await call(alice, 'kp', 'staffPipeline', { view: 'mine' })).cards, []);
+      await refused(call(alice, 'piuk', 'staffPipeline'), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffPipeline', { pipelineId: pipeline.piuk }), 404, 'not_found');
       let view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
       assert.deepEqual([view.contact.owner.name, view.contact.source], ['Founder', 'website']);
       assert.deepEqual(view.opportunities.map((o: any) => [o.id, o.stageId]), [[deal, stage.enquiry]]);
@@ -315,6 +323,8 @@ test('KPUK staff desk on existing CRM contacts with outbound messaging off: acce
       view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
       const v1 = await call(alice, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.viewing, expectedRowVersion: view.opportunities[0].rowVersion,
         note: 'Viewing on Friday', commandKey: key() });
+      const movedBoard = await call(alice, 'kp', 'staffPipeline', { view: 'mine' });
+      assert.deepEqual(movedBoard.cards.map((c: any) => [c.id, c.stageId, c.rowVersion]), [[deal, stage.viewing, v1.rowVersion]]);
       // A stale version (Alice's earlier read) cannot overwrite a newer move.
       await refused(call(bob, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.let, expectedRowVersion: view.opportunities[0].rowVersion, commandKey: key() }),
         409, 'stale_record');
