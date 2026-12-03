@@ -59,6 +59,24 @@ export interface MoveOpportunityStageResult {
   rowVersion: number;
 }
 
+/** An internal follow-up task on an existing contact (and optionally one of its opportunities). */
+export interface CreateTaskCommand {
+  commandKey: string;
+  contactId: string;
+  opportunityId?: string | null;
+  title: string;
+  description?: string | null;
+  assigneeUserId?: string | null;
+  dueAt?: string | null;
+}
+
+export interface CreateTaskResult {
+  disposition: 'applied' | 'replayed';
+  taskId: string;
+  contactId: string;
+  rowVersion: number;
+}
+
 export interface CompleteTaskCommand {
   commandKey: string;
   taskId: string;

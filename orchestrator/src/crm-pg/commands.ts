@@ -14,6 +14,8 @@ import type {
   CompleteTaskCommand,
   CompleteTaskResult,
   ContactPointKind,
+  CreateTaskCommand,
+  CreateTaskResult,
   CreateLeadCommand,
   CreateLeadResult,
   CrmCommandDependencies,
@@ -62,6 +64,16 @@ interface NormalizedMoveStage {
   targetStageId: string;
   expectedRowVersion: number;
   note: string | null;
+}
+
+interface NormalizedCreateTask {
+  commandKey: string;
+  contactId: string;
+  opportunityId: string | null;
+  title: string;
+  description: string | null;
+  assigneeUserId: string | null;
+  dueAt: string | null;
 }
 
 interface NormalizedCompleteTask {
@@ -236,6 +248,18 @@ function normalizeMoveStage(input: MoveOpportunityStageCommand): NormalizedMoveS
   };
 }
 
+function normalizeCreateTask(input: CreateTaskCommand): NormalizedCreateTask {
+  return {
+    commandKey: commandKey(input.commandKey),
+    contactId: uuid(input.contactId, 'contactId'),
+    opportunityId: optionalUuid(input.opportunityId, 'opportunityId'),
+    title: requiredText(input.title, 'title', 240),
+    description: optionalText(input.description, 'description', 4_000),
+    assigneeUserId: optionalUuid(input.assigneeUserId, 'assigneeUserId'),
+    dueAt: canonicalDate(input.dueAt, 'dueAt'),
+  };
+}
+
 function normalizeCompleteTask(input: CompleteTaskCommand): NormalizedCompleteTask {
   return {
     commandKey: commandKey(input.commandKey),
@@ -314,6 +338,14 @@ function isMoveStageResult(value: unknown): value is MoveOpportunityStageResult 
     && typeof value.fromStageId === 'string'
     && typeof value.toStageId === 'string'
     && ['open', 'won', 'lost'].includes(String(value.status))
+    && typeof value.rowVersion === 'number';
+}
+
+function isCreateTaskResult(value: unknown): value is CreateTaskResult {
+  return isRecord(value)
+    && (value.disposition === 'applied' || value.disposition === 'replayed')
+    && typeof value.taskId === 'string'
+    && typeof value.contactId === 'string'
     && typeof value.rowVersion === 'number';
 }
 
@@ -602,6 +634,91 @@ export class CrmCommandService {
         status: targetStage.status,
         rowVersion: updatedVersion,
       });
+      await repository.completeCommand({ receiptId: claim.id, payloadHash, result, completedAt: at });
+      return result;
+    });
+  }
+
+  /**
+   * Adds an open task to an existing live contact of the current workspace (optionally on one of its opportunities),
+   * with its own receipt, a 'crm.task.created' activity written under the acting user (who created it), and an outbox
+   * event. The task row has no creator column; the activity is the record of who created it.
+   */
+  async createTask(context: DatabaseRequestContext, command: CreateTaskCommand): Promise<CreateTaskResult> {
+    validatePortalCommandContext(context);
+    const input = normalizeCreateTask(command);
+    const payloadHash = requestHash(context, 'crm.createTask', input);
+    return this.dependencies.transactionRunner.run(context, async (transaction) => {
+      const repository = new CrmPgRepository(transaction);
+      const at = this.now().toISOString();
+      const claim = await repository.claimCommand({
+        id: this.nextId(),
+        commandName: 'crm.createTask',
+        commandKey: input.commandKey,
+        requestId: context.requestId,
+        actorUserId: actorUserId(context),
+        payloadHash,
+        createdAt: at,
+      });
+      if (!hashesEqual(claim.payloadHash, payloadHash)) throw new IdempotencyKeyReusedError();
+      if (!claim.inserted) {
+        if (claim.status === 'succeeded') return replayResult(claim.result, isCreateTaskResult);
+        throw new CommandInProgressError();
+      }
+
+      const contact = await repository.lockLiveContact(input.contactId);
+      if (!contact) throw new CrmEntityNotFoundError('Contact');
+      if (input.opportunityId) {
+        const opportunity = await repository.lockOpportunity(input.opportunityId);
+        if (!opportunity || opportunity.contactId !== input.contactId) throw new CrmEntityNotFoundError('Opportunity');
+      }
+      const taskId = this.nextId();
+      await repository.insertTask({
+        id: taskId,
+        contactId: input.contactId,
+        opportunityId: input.opportunityId,
+        title: input.title,
+        description: input.description,
+        assigneeUserId: input.assigneeUserId,
+        dueAt: input.dueAt,
+        createdAt: at,
+      });
+
+      const correlationId = this.nextId();
+      await repository.insertActivity({
+        id: this.nextId(),
+        contactId: input.contactId,
+        opportunityId: input.opportunityId,
+        taskId,
+        activityType: 'crm.task.created',
+        actorUserId: actorUserId(context),
+        actorKind: context.actorKind,
+        subject: 'Task created',
+        body: input.description,
+        metadata: { title: input.title, dueAt: input.dueAt, assigneeUserId: input.assigneeUserId },
+        requestId: context.requestId,
+        correlationId,
+        causationId: null,
+        occurredAt: at,
+      });
+      const event = createPlatformEvent({
+        id: this.nextId(),
+        type: 'crm.task.created',
+        workspaceId: context.workspaceId,
+        occurredAt: at,
+        actorId: actorUserId(context),
+        correlationId,
+        payload: {
+          taskId,
+          contactId: input.contactId,
+          opportunityId: input.opportunityId,
+          assigneeUserId: input.assigneeUserId,
+          dueAt: input.dueAt,
+        } as JsonObject,
+      });
+      await repository.insertOutboxEvent(event, 'task', taskId, context.requestId);
+
+      const result = Object.freeze<CreateTaskResult>({ disposition: 'applied', taskId, contactId: input.contactId, rowVersion: 1 });
       await repository.completeCommand({ receiptId: claim.id, payloadHash, result, completedAt: at });
       return result;
     });

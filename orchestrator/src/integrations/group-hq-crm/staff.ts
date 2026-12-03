@@ -119,14 +119,16 @@ export class RecordingTestTransport implements StaffMessageTransport {
 }
 
 export const STAFF_ACTIONS = new Set(['staffWhoAmI', 'staffQueue', 'staffLead', 'staffNote', 'staffCall', 'staffAssign',
-  'staffMoveStage', 'staffAppointment', 'staffUpdateContact', 'staffSend', 'staffActivity',
+  'staffMoveStage', 'staffAppointment', 'staffUpdateContact', 'staffSend', 'staffActivity', 'staffCreateTask', 'staffCompleteTask',
   'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus']);
 const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus']);
 export const isStaffAction = (action: unknown): action is string => typeof action === 'string' && STAFF_ACTIONS.has(action);
 
 const CALL_OUTCOMES = new Set(['connected', 'no_answer', 'voicemail', 'callback_requested', 'wrong_number', 'not_interested']);
 const REPORT_TYPES = ['crm.message.queued', 'crm.call.logged', 'crm.appointment.booked', 'crm.opportunity.stage_changed',
-  'crm.note.added', 'crm.contact.assigned', 'crm.contact.updated'];
+  'crm.note.added', 'crm.contact.assigned', 'crm.contact.updated', 'crm.task.created', 'crm.task.completed'];
+/** The activities that make a task: whoever wrote the first of these for a task created it. */
+const TASK_ORIGINS = ['crm.task.created', 'crm.appointment.booked', 'crm.lead.created'];
 
 interface Member { user_id: string; display_name: string; email: string | null; role: string; status: string; revoked_at: Date | null }
 
@@ -172,6 +174,8 @@ export class GroupHqStaffCrm {
         case 'staffAssign': return { ...base, ...(await this.assign(context, input, actor)) };
         case 'staffMoveStage': return { ...base, ...(await this.moveStage(context, input)) };
         case 'staffAppointment': return { ...base, ...(await this.appointment(context, input, actor)) };
+        case 'staffCreateTask': return { ...base, ...(await this.createTask(context, input, actor)) };
+        case 'staffCompleteTask': return { ...base, ...(await this.completeTask(context, input)) };
         case 'staffUpdateContact': return { ...base, ...(await this.updateContact(context, input, actor)) };
         case 'staffSend': return { ...base, ...(await this.send(context, scope, input, actor)) };
         case 'staffActivity': return { ...base, ...(await this.activity(context, input, actor)) };
@@ -260,12 +264,14 @@ export class GroupHqStaffCrm {
       const { rows } = await tx.query<Record<string, unknown>>(`/* group-hq.staff.queue */
         SELECT c.id, c.display_name AS name, c.source, c.lifecycle_status AS lifecycle, c.owner_user_id, c.updated_at,
           o.id AS opportunity_id, o.status AS opportunity_status, o.stage_name, o.value_minor,
-          (SELECT min(t.due_at) FROM app.tasks t WHERE t.workspace_id=c.workspace_id AND t.contact_id=c.id AND t.status='open') AS next_task_at,
+          nt.due_at AS next_task_at, nt.title AS next_task_title, nt.assignee_user_id AS next_task_assignee, nt.id AS next_task_id,
           (SELECT max(a.occurred_at) FROM app.activities a WHERE a.workspace_id=c.workspace_id AND a.contact_id=c.id) AS last_activity_at
         FROM app.contacts c
         LEFT JOIN LATERAL (SELECT op.id, op.status, s.name AS stage_name, op.value_minor FROM app.opportunities op
           JOIN app.pipeline_stages s ON s.workspace_id=op.workspace_id AND s.id=op.stage_id
           WHERE op.workspace_id=c.workspace_id AND op.contact_id=c.id ORDER BY (op.status='open') DESC, op.updated_at DESC, op.id DESC LIMIT 1) o ON true
+        LEFT JOIN LATERAL (SELECT t.id, t.due_at, t.title, t.assignee_user_id FROM app.tasks t
+          WHERE t.workspace_id=c.workspace_id AND t.contact_id=c.id AND t.status='open' ORDER BY t.due_at NULLS LAST, t.created_at, t.id LIMIT 1) nt ON true
         WHERE c.workspace_id=app_private.current_workspace_id() AND c.deleted_at IS NULL AND c.lifecycle_status<>'archived'
           AND ($1='all' OR ($1='mine' AND c.owner_user_id=$2::uuid) OR ($1='unassigned' AND c.owner_user_id IS NULL))
         ORDER BY c.updated_at DESC, c.id DESC LIMIT $3 OFFSET $4`, [view, actor.userId, limit + 1, offset]);
@@ -273,6 +279,8 @@ export class GroupHqStaffCrm {
         leads: rows.slice(0, limit).map(row => ({ id: row.id, name: row.name, source: row.source, lifecycle: row.lifecycle,
           owner: person(members, row.owner_user_id as string | null), updatedAt: iso(row.updated_at),
           nextTaskAt: iso(row.next_task_at), lastActivityAt: iso(row.last_activity_at),
+          nextTask: row.next_task_id ? { id: row.next_task_id, title: row.next_task_title, dueAt: iso(row.next_task_at),
+            assignee: person(members, row.next_task_assignee as string | null) } : null,
           opportunity: row.opportunity_id ? { id: row.opportunity_id, status: row.opportunity_status, stage: row.stage_name,
             valueMinor: Number(row.value_minor ?? 0) } : null })) };
     });
@@ -303,11 +311,22 @@ export class GroupHqStaffCrm {
       const stages = pipelines.length ? (await tx.query<Record<string, unknown>>(`SELECT id,pipeline_id,name,position,stage_type
           FROM app.pipeline_stages WHERE workspace_id=app_private.current_workspace_id() AND pipeline_id=ANY($1::uuid[])
           ORDER BY pipeline_id,position`, [pipelines])).rows : [];
-      const tasks = (await tx.query<Record<string, unknown>>(`SELECT id,title,description,due_at,assignee_user_id,status FROM app.tasks
-          WHERE workspace_id=app_private.current_workspace_id() AND contact_id=$1::uuid AND status='open' ORDER BY due_at NULLS LAST,id LIMIT 50`,
-        [contactId])).rows;
+      // Every task of this contact that the timeline or the open list names, with who created it (its first origin
+      // activity) and, once done, who completed it. Open tasks are listed soonest first; the first is the next task.
+      const allTasks = (await tx.query<Record<string, unknown>>(`SELECT t.id,t.title,t.description,t.due_at,t.assignee_user_id,t.status,
+          t.row_version,t.completed_at,t.completed_by_user_id,t.created_at,
+          (SELECT a.actor_user_id FROM app.activities a WHERE a.workspace_id=t.workspace_id AND a.task_id=t.id AND a.actor_kind='user'
+            AND a.activity_type=ANY($2::text[]) ORDER BY a.occurred_at,a.id LIMIT 1) AS created_by
+        FROM app.tasks t WHERE t.workspace_id=app_private.current_workspace_id() AND t.contact_id=$1::uuid
+        ORDER BY (t.status='open') DESC, t.due_at NULLS LAST, t.created_at, t.id LIMIT 200`, [contactId, TASK_ORIGINS])).rows;
+      const taskView = (t: Record<string, unknown>) => ({ id: t.id, title: t.title, description: t.description, dueAt: iso(t.due_at),
+        status: t.status, rowVersion: Number(t.row_version), assignee: person(byId, t.assignee_user_id as string | null),
+        createdBy: person(byId, t.created_by as string | null), createdAt: iso(t.created_at),
+        completedBy: person(byId, t.completed_by_user_id as string | null), completedAt: iso(t.completed_at) });
+      const taskById = new Map(allTasks.map(t => [t.id as string, taskView(t)]));
+      const tasks = allTasks.filter(t => t.status === 'open').slice(0, 50);
       const activities = (await tx.query<Record<string, unknown>>(`SELECT id,activity_type,channel,actor_kind,actor_user_id,subject,body,
-          metadata,occurred_at FROM app.activities WHERE workspace_id=app_private.current_workspace_id() AND contact_id=$1::uuid
+          metadata,occurred_at,task_id FROM app.activities WHERE workspace_id=app_private.current_workspace_id() AND contact_id=$1::uuid
           ORDER BY occurred_at DESC,id DESC LIMIT 100`, [contactId])).rows;
       const messages = (await tx.query<Record<string, unknown>>('SELECT * FROM app_private.ghq_messages($1::uuid)', [contactId])).rows;
       const messageByActivity = new Map(messages.map(m => [m.activity_id as string, m]));
@@ -319,8 +338,8 @@ export class GroupHqStaffCrm {
           stage: o.stage, rowVersion: Number(o.row_version), valueMinor: Number(o.value_minor ?? 0), currency: o.currency,
           owner: person(byId, o.owner_user_id as string | null) })),
         stages: stages.map(s => ({ id: s.id, pipelineId: s.pipeline_id, name: s.name, position: s.position, type: s.stage_type })),
-        tasks: tasks.map(t => ({ id: t.id, title: t.title, description: t.description, dueAt: iso(t.due_at),
-          assignee: person(byId, t.assignee_user_id as string | null) })),
+        tasks: tasks.map(t => taskView(t)),
+        nextTask: tasks.length ? taskView(tasks[0]!) : null,
         timeline: activities.map(a => {
           const meta = record(a.metadata) ? a.metadata : {};
           const message = messageByActivity.get(a.id as string);
@@ -333,6 +352,7 @@ export class GroupHqStaffCrm {
               settledAt: iso(message.settled_at) } : null,
             owner: a.activity_type === 'crm.contact.assigned' ? { from: person(byId, meta.fromOwnerUserId as string | null),
               to: person(byId, meta.toOwnerUserId as string | null) } : null,
+            task: a.task_id ? taskById.get(a.task_id as string) ?? null : null,
             details: pickDetails(meta) };
         }),
         messages: messages.map(m => ({ id: m.id, direction: m.direction, channel: m.channel, status: m.status, body: m.body,
@@ -420,6 +440,46 @@ export class GroupHqStaffCrm {
           metadata: { startsAt, durationMinutes: minutes, location, assigneeUserId: assignee, actorName: actor.name } });
         return { contactId, taskId, activityId };
       }));
+  }
+
+  /**
+   * An internal follow-up task on an existing lead, through the CRM's own task command (receipt, activity, outbox), so
+   * the creating person is the activity's actor. The assignee (default: the person creating it) must be able to write
+   * in this brand now; a revoked or unknown person is refused before anything is written.
+   */
+  private async createTask(context: DatabaseRequestContext, input: Record<string, unknown>, actor: StaffActor) {
+    const contactId = uuid(input.contactId), key = commandKey(input.commandKey), title = text(input.title, 240), dueAt = timestamp(input.dueAt);
+    const description = optionalText(input.description, 2000), opportunityId = optionalUuid(input.opportunityId);
+    const assignee = optionalUuid(input.assigneeUserId) ?? actor.userId;
+    await this.run(context, async tx => {
+      await this.contact(tx, contactId);
+      const ok = await tx.query<{ ok: boolean }>('SELECT app_private.can_write_workspace($1::uuid,app_private.current_workspace_id()) AS ok', [assignee]);
+      if (ok.rows[0]?.ok !== true) throw new StaffCrmError(409, 'assignee_unavailable');
+    });
+    const result = await this.commands.createTask(context, { commandKey: key, contactId, opportunityId, title, description, assigneeUserId: assignee, dueAt });
+    return { ...result, assigneeUserId: assignee, dueAt };
+  }
+
+  /**
+   * Completes one open task of this lead through the CRM's own command (expected row version, receipt). The same form
+   * sent twice replays; a task someone else has completed (or a stale version of a completed task) is 'task_closed'.
+   */
+  private async completeTask(context: DatabaseRequestContext, input: Record<string, unknown>) {
+    const contactId = uuid(input.contactId), taskId = uuid(input.taskId), key = commandKey(input.commandKey);
+    const expectedRowVersion = Number(input.expectedRowVersion);
+    if (!Number.isSafeInteger(expectedRowVersion) || expectedRowVersion < 1) throw new StaffCrmError(400, 'invalid_request');
+    const status = () => this.run(context, async tx => (await tx.query<{ status: string }>(
+      'SELECT status FROM app.tasks WHERE id=$1::uuid AND contact_id=$2::uuid AND workspace_id=app_private.current_workspace_id()',
+      [taskId, contactId])).rows[0]?.status ?? null);
+    await this.run(context, tx => this.contact(tx, contactId));
+    if ((await status()) === null) throw new StaffCrmError(404, 'task_not_found');
+    try {
+      return { contactId, ...(await this.commands.completeTask(context, { commandKey: key, taskId, expectedRowVersion })) };
+    } catch (error) {
+      if ((error instanceof OptimisticConflictError || error instanceof InvalidCrmStateError) && (await status()) !== 'open')
+        throw new StaffCrmError(409, 'task_closed');
+      throw error;
+    }
   }
 
   private async updateContact(context: DatabaseRequestContext, input: Record<string, unknown>, actor: StaffActor) {
@@ -512,7 +572,8 @@ export class GroupHqStaffCrm {
         const meta = record(row.metadata) ? row.metadata : {};
         const category = categorise(row.activity_type as string, meta);
         const id = row.actor_user_id as string;
-        const bucket = totals.get(id) ?? { outreach: 0, calls: 0, messages: 0, appointments: 0, dealsProgressed: 0, salesClosed: 0, notes: 0, assignments: 0 };
+        const bucket = totals.get(id) ?? { outreach: 0, calls: 0, messages: 0, appointments: 0, dealsProgressed: 0, salesClosed: 0, notes: 0, assignments: 0,
+          tasksCreated: 0, tasksCompleted: 0 };
         if (category === 'message') { bucket.outreach!++; bucket.messages!++; }
         else if (category === 'call') { bucket.outreach!++; bucket.calls!++; }
         else if (category) bucket[category] = (bucket[category] ?? 0) + 1;
@@ -533,6 +594,8 @@ function categorise(type: string, meta: Record<string, unknown>): string | null 
     case 'crm.appointment.booked': return 'appointments';
     case 'crm.note.added': return 'notes';
     case 'crm.contact.assigned': return 'assignments';
+    case 'crm.task.created': return 'tasksCreated';
+    case 'crm.task.completed': return 'tasksCompleted';
     case 'crm.opportunity.stage_changed': return meta.status === 'won' ? 'salesClosed' : meta.status === 'open' ? 'dealsProgressed' : 'dealsLost';
     default: return null;
   }
@@ -549,7 +612,7 @@ function person(members: Map<string, Member>, id: string | null, recordedName?: 
 }
 function pickDetails(meta: Record<string, unknown>) {
   const out: Record<string, unknown> = {};
-  for (const key of ['outcome', 'direction', 'durationMinutes', 'startsAt', 'location', 'status', 'fromStageId', 'toStageId', 'changed', 'subject'])
+  for (const key of ['outcome', 'direction', 'durationMinutes', 'startsAt', 'location', 'status', 'fromStageId', 'toStageId', 'changed', 'subject', 'title', 'dueAt'])
     if (meta[key] !== undefined && meta[key] !== null) out[key] = meta[key];
   return out;
 }
