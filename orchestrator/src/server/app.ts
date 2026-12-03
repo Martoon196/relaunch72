@@ -32,6 +32,7 @@ import { entitlementForOrder, type BuildEntitlement } from './entitlements.js';
 import { oneOffCheckoutBlockers, subscriptionCheckoutBlockers } from './readiness.js';
 import { canonicalIntake } from '../intake/canonical.js';
 import { KPUK_BRIEF_INTAKE_PATH, KPUK_BRIEF_MAX_BYTES, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
+import { WORDPRESS_LEAD_INTAKE_PATH, type WordPressLeadIntake } from '../integrations/wordpress-leads/intake.js';
 import {
   PROPERTY_PREDATOR_EXTERNAL_EVENT_PATH,
   type PropertyPredatorExternalEventBridgeMount,
@@ -90,6 +91,7 @@ export interface AppDeps {
   groupHqCrm?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
   groupHqInboxCrm?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
   kpukBriefIntake?: KpukBriefIntake;
+  wordPressLeadIntake?: WordPressLeadIntake;
   /** Founder-only webinar listing for Group HQ's Webinars section (same bearer token as the CRM read bridge). */
   groupHqWebinars?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
   /** Signed unsubscribe for PP follow-up emails (0152); absent until the run store is composed. */
@@ -341,14 +343,17 @@ export function createApp(deps: AppDeps) {
       return;
     }
 
-    if (url.pathname === KPUK_BRIEF_INTAKE_PATH) {
+    const isWordPressLead = url.pathname === WORDPRESS_LEAD_INTAKE_PATH;
+    if (url.pathname === KPUK_BRIEF_INTAKE_PATH || isWordPressLead) {
       res.setHeader('Cache-Control', 'no-store');
-      if (!deps.kpukBriefIntake || req.method !== 'POST' || url.search) return send(res, 404, { error: 'not_found' });
+      const intake = isWordPressLead ? deps.wordPressLeadIntake : deps.kpukBriefIntake;
+      if (!intake || req.method !== 'POST' || url.search) return send(res, 404, { error: 'not_found' });
       if (activePortalRequests >= portalMaxConcurrentRequests) return sendPortalRuntimeStatus(res, 429);
       activePortalRequests += 1;
       try {
         const body = await readBody(req, KPUK_BRIEF_MAX_BYTES);
-        const result = await deps.kpukBriefIntake.receive(req.headers['x-kpuk-timestamp'], req.headers['x-kpuk-signature'], body);
+        const prefix = isWordPressLead ? 'x-r72-lead' : 'x-kpuk';
+        const result = await intake.receive(req.headers[`${prefix}-timestamp`], req.headers[`${prefix}-signature`], body);
         send(res, result.status, result.body);
       } catch (error) {
         if (error instanceof BodyTooLargeError) send(res, 413, SAFE_ERROR.bodyTooLarge);
