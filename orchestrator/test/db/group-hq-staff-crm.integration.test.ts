@@ -214,3 +214,182 @@ test('named staff: attribution, reassignment, brand scope, revocation, opt-outs 
       } finally { await seed.end(); }
     }
   });
+
+/*
+ * KPUK staff desk with outbound messaging off: the brand's EXISTING CRM contacts (made before any staff login, with the
+ * founder's own note, deal and task already on them) are worked by two synthetic staff members through the signed bridge
+ * under the real roles, with no staff transport and no sender, so nothing can leave. Proves brand access, assignment,
+ * stage moves, notes and logged calls, each named; that revocation blocks every new action at once while the revoked
+ * person's history stays visible and named to the founder and to the colleague who carries on.
+ */
+test('KPUK staff desk on existing CRM contacts with outbound messaging off: access, assignment, stages, notes, calls, revocation',
+  { skip: testDatabaseSkipReason() }, async () => {
+    const url = process.env.TEST_DATABASE_URL!;
+    assertDisposableTestDatabase(url);
+    const seed = new Client({ connectionString: url }); await seed.connect();
+    const suffix = randomUUID().slice(0, 8);
+    const org = randomUUID(), kp = randomUUID(), piuk = randomUUID(), owner = randomUUID();
+    const pipeline = { kp: randomUUID(), piuk: randomUUID() };
+    const stage = { enquiry: randomUUID(), viewing: randomUUID(), offer: randomUUID(), let: randomUUID(), piukNew: randomUUID() };
+    const founder = `founder-${suffix}@example.test`, alice = `alice-${suffix}@example.test`, bob = `bob-${suffix}@example.test`;
+    const rolePool = (role: 'r72_web' | 'r72_crm_command') => ({ async connect() {
+      const c = new Client({ connectionString: url }); await c.connect(); await c.query(`SET ROLE ${role}`);
+      return { query: c.query.bind(c), release() { void c.end(); } };
+    } }) as unknown as Pick<Pool, 'connect'>;
+    const created: string[] = [];
+    try {
+      await seed.query('SET ROLE r72_owner');
+      await seed.query("INSERT INTO app.organizations(id,name,slug,kind) VALUES($1,'KPUK desk proof',$2,'direct_customer')", [org, `kpdesk-${suffix}`]);
+      await seed.query("INSERT INTO app.users(id,email,display_name,status) VALUES($1,$2,'Founder','active')", [owner, founder]);
+      await seed.query("INSERT INTO app.workspaces(id,organization_id,name,slug) VALUES($1,$3,'KPUK desk proof','kp-desk-proof'),($2,$3,'PIUK desk proof','piuk-desk-proof')", [kp, piuk, org]);
+      await seed.query("INSERT INTO app.organization_memberships(organization_id,user_id,role,status) VALUES($1,$2,'owner','active')", [org, owner]);
+      await seed.query("INSERT INTO app.workspace_memberships(workspace_id,organization_id,user_id,role,status) VALUES($1,$3,$4,'owner','active'),($2,$3,$4,'owner','active')", [kp, piuk, org, owner]);
+      await seed.query("INSERT INTO app.pipelines(id,workspace_id,name,slug,is_default) VALUES($1,$2,'Lettings','lettings',true),($3,$4,'Sales','sales',true)", [pipeline.kp, kp, pipeline.piuk, piuk]);
+      await seed.query(`INSERT INTO app.pipeline_stages(id,workspace_id,pipeline_id,name,slug,position,stage_type,is_terminal) VALUES
+        ($1,$5,$6,'Enquiry','enquiry',1,'open',false),($2,$5,$6,'Viewing booked','viewing',2,'open',false),($3,$5,$6,'Offer','offer',3,'open',false),
+        ($4,$5,$6,'Let agreed','let',4,'won',true),($7,$8,$9,'New','new',1,'open',false)`,
+      [stage.enquiry, stage.viewing, stage.offer, stage.let, kp, pipeline.kp, stage.piukNew, piuk, pipeline.piuk]);
+
+      // KPUK's existing CRM, as it stands before any staff login: a landlord the founder owns (with the founder's note,
+      // an open deal and a follow-up task) and an unassigned tenant enquiry. A PIUK contact sits in the other brand.
+      const landlord = randomUUID(), tenant = randomUUID(), piukLead = randomUUID(), deal = randomUUID(), task = randomUUID(), oldNote = randomUUID();
+      await seed.query(`INSERT INTO app.contacts(id,workspace_id,display_name,owner_user_id,source,created_at,updated_at) VALUES
+        ($1,$3,'Synthetic Landlord',$4,'website',now()-interval '30 days',now()-interval '30 days'),($2,$3,'Synthetic Tenant',NULL,'rightmove',now()-interval '2 days',now()-interval '2 days')`,
+      [landlord, tenant, kp, owner]);
+      await seed.query(`INSERT INTO app.contact_points(id,workspace_id,contact_id,kind,value,normalized_value,is_primary) VALUES
+        ($1,$3,$4,'email','landlord-${suffix}@example.test','landlord-${suffix}@example.test',true),($2,$3,$4,'phone','+447700900456','+447700900456',true)`,
+      [randomUUID(), randomUUID(), kp, landlord]);
+      await seed.query(`INSERT INTO app.opportunities(id,workspace_id,contact_id,pipeline_id,stage_id,name,status,owner_user_id)
+        VALUES($1,$2,$3,$4,$5,'2-bed let, Leeds','open',$6)`, [deal, kp, landlord, pipeline.kp, stage.enquiry, owner]);
+      await seed.query(`INSERT INTO app.tasks(id,workspace_id,contact_id,opportunity_id,title,assignee_user_id,status,due_at)
+        VALUES($1,$2,$3,$4,'Send the landlord pack',$5,'open',now()+interval '1 day')`, [task, kp, landlord, deal, owner]);
+      await seed.query(`INSERT INTO app.activities(id,workspace_id,contact_id,activity_type,channel,actor_kind,actor_user_id,subject,body,occurred_at)
+        VALUES($1,$2,$3,'crm.note.added','crm','user',$4,'Note','Owns three flats in Leeds',now()-interval '29 days')`, [oldNote, kp, landlord, owner]);
+      await seed.query("INSERT INTO app.contacts(id,workspace_id,display_name) VALUES($1,$2,'PIUK synthetic lead')", [piukLead, piuk]);
+
+      const scope = (workspaceId: string, label: string, pipelineId: string, stageId: string) => ({ label, workspaceId, organizationId: org,
+        ownerUserId: owner, pipelineId, stageId, actorEmails: [founder] });
+      const config: InboxCrmConfig = { secret: 'test-only-secret-' + 'x'.repeat(32), scopes: {
+        kp: scope(kp, 'Key Properties UK', pipeline.kp, stage.enquiry), piuk: scope(piuk, 'Prop Invest UK', pipeline.piuk, stage.piukNew) } };
+      // Outbound messaging off: no staff transport at all.
+      const service = new GroupHqInboxCrmService(rolePool('r72_web'), createInboxCrmRunner(rolePool('r72_crm_command')), config,
+        { staffRunner: createStaffCrmRunner(rolePool('r72_crm_command')) });
+      const call = (actorEmail: string, brand: string, action: string, extra: Record<string, unknown> = {}) =>
+        service.execute({ requestId: randomUUID(), actorEmail, brand, action, ...extra }) as Promise<Record<string, any>>;
+      const refused = (promise: Promise<unknown>, status: number, code?: string) => assert.rejects(promise,
+        e => e instanceof InboxCrmError && e.status === status && (code === undefined || e.code === code));
+      const key = () => `k-${randomUUID()}`;
+
+      // Brand access: nothing before a grant; KPUK only after it.
+      await refused(call(alice, 'kp', 'staffQueue'), 403, 'forbidden_scope');
+      const a = await call(founder, 'kp', 'staffGrant', { email: alice, displayName: 'Alice Staff' });
+      const b = await call(founder, 'kp', 'staffGrant', { email: bob, displayName: 'Bob Staff' });
+      const aliceId = a.userId as string, bobId = b.userId as string;
+      created.push(aliceId, bobId);
+      await refused(call(alice, 'piuk', 'staffQueue'), 403, 'forbidden_scope');
+      await refused(call(bob, 'piuk', 'staffLead', { contactId: piukLead }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffNote', { contactId: piukLead, body: 'x', commandKey: key() }), 404, 'contact_not_found');
+      await refused(call(alice, 'kp', 'staffGrant', { email: `x-${suffix}@example.test` }), 403, 'owner_only');
+
+      // The existing contacts are on the desk as they were: owner, deal, task and the founder's earlier note.
+      const all = (await call(alice, 'kp', 'staffQueue')).leads.map((l: any) => l.id);
+      assert.ok(all.includes(landlord) && all.includes(tenant) && !all.includes(piukLead));
+      assert.deepEqual((await call(bob, 'kp', 'staffQueue', { view: 'unassigned' })).leads.map((l: any) => l.id), [tenant]);
+      let view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
+      assert.deepEqual([view.contact.owner.name, view.contact.source], ['Founder', 'website']);
+      assert.deepEqual(view.opportunities.map((o: any) => [o.id, o.stageId]), [[deal, stage.enquiry]]);
+      assert.deepEqual(view.tasks.map((t: any) => [t.id, t.assignee.name]), [[task, 'Founder']]);
+      assert.deepEqual(view.timeline.map((t: any) => [t.id, t.actor.name]), [[oldNote, 'Founder']]);
+
+      // Messaging is off: no business sender, so there is nothing to send from, and a send is refused.
+      assert.deepEqual((await call(alice, 'kp', 'staffSenders')).senders, []);
+      await refused(call(alice, 'kp', 'staffSend', { contactId: landlord, pointId: view.points[0].id, senderId: randomUUID(), body: 'x', commandKey: key() }), 409, 'sender_unavailable');
+
+      // Alice works the landlord: note (replay-safe), a call with no answer, takes it from the founder, books the viewing stage.
+      const noteKey = key();
+      const n1 = await call(alice, 'kp', 'staffNote', { contactId: landlord, body: 'Wants a fully managed service', commandKey: noteKey });
+      const n2 = await call(alice, 'kp', 'staffNote', { contactId: landlord, body: 'Wants a fully managed service', commandKey: noteKey });
+      assert.equal(n2.activityId, n1.activityId);
+      await call(alice, 'kp', 'staffCall', { contactId: landlord, outcome: 'no_answer', durationMinutes: 0, commandKey: key() });
+      await call(alice, 'kp', 'staffAssign', { contactId: landlord, ownerUserId: aliceId, commandKey: key() });
+      view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
+      const v1 = await call(alice, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.viewing, expectedRowVersion: view.opportunities[0].rowVersion,
+        note: 'Viewing on Friday', commandKey: key() });
+      // A stale version (Alice's earlier read) cannot overwrite a newer move.
+      await refused(call(bob, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.let, expectedRowVersion: view.opportunities[0].rowVersion, commandKey: key() }),
+        409, 'stale_record');
+      // Alice also picks up the unassigned tenant enquiry.
+      await call(alice, 'kp', 'staffAssign', { contactId: tenant, ownerUserId: aliceId, commandKey: key() });
+      await call(alice, 'kp', 'staffNote', { contactId: tenant, body: 'Looking from January', commandKey: key() });
+      assert.deepEqual((await call(alice, 'kp', 'staffQueue', { view: 'mine' })).leads.map((l: any) => l.id).sort(), [landlord, tenant].sort());
+
+      // Bob takes the landlord over, calls back, notes and moves the deal to Offer.
+      await call(bob, 'kp', 'staffAssign', { contactId: landlord, ownerUserId: bobId, commandKey: key() });
+      await call(bob, 'kp', 'staffCall', { contactId: landlord, outcome: 'connected', notes: 'Agreed fees', durationMinutes: 12, commandKey: key() });
+      await call(bob, 'kp', 'staffNote', { contactId: landlord, body: 'Offer at asking', commandKey: key() });
+      // Taking the contact over also moved the deal's owner, so Bob moves it from a fresh read, not Alice's version.
+      await refused(call(bob, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.offer, expectedRowVersion: v1.rowVersion, commandKey: key() }), 409, 'stale_record');
+      const fresh = (await call(bob, 'kp', 'staffLead', { contactId: landlord })).opportunities[0];
+      await call(bob, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.offer, expectedRowVersion: fresh.rowVersion, commandKey: key() });
+
+      // Each action is named on the timeline; the founder's earlier note stays the founder's.
+      view = await call(bob, 'kp', 'staffLead', { contactId: landlord });
+      assert.deepEqual([view.contact.owner.name, view.opportunities[0].stageId, view.opportunities[0].owner.name], ['Bob Staff', stage.offer, 'Bob Staff']);
+      const by = (type: string) => view.timeline.filter((t: any) => t.type === type);
+      assert.deepEqual(by('crm.note.added').map((t: any) => [t.actor.name, t.body]),
+        [['Bob Staff', 'Offer at asking'], ['Alice Staff', 'Wants a fully managed service'], ['Founder', 'Owns three flats in Leeds']]);
+      assert.deepEqual(by('crm.call.logged').map((t: any) => [t.actor.name, t.details.outcome]), [['Bob Staff', 'connected'], ['Alice Staff', 'no_answer']]);
+      assert.deepEqual(by('crm.contact.assigned').map((t: any) => [t.actor.name, t.owner.from?.name ?? null, t.owner.to.name]),
+        [['Bob Staff', 'Alice Staff', 'Bob Staff'], ['Alice Staff', 'Founder', 'Alice Staff']]);
+      assert.deepEqual(by('crm.opportunity.stage_changed').map((t: any) => [t.actor.name, t.details.toStageId]), [['Bob Staff', stage.offer], ['Alice Staff', stage.viewing]]);
+      const rows = await seed.query(`SELECT actor_user_id, count(*)::int AS n FROM app.activities WHERE workspace_id=$1 AND actor_kind='user' GROUP BY 1`, [kp]);
+      const count = (id: string) => rows.rows.find(r => r.actor_user_id === id)?.n ?? 0;
+      assert.deepEqual([count(owner), count(aliceId), count(bobId)], [1, 6, 4]);
+      const history = await seed.query('SELECT changed_by_user_id FROM app.opportunity_stage_history WHERE workspace_id=$1 AND opportunity_id=$2 ORDER BY changed_at', [kp, deal]);
+      assert.deepEqual(history.rows.map(r => r.changed_by_user_id), [aliceId, bobId]);
+
+      // Revocation: Alice loses KPUK while she still owns the tenant. Every new action is refused at once.
+      assert.equal((await call(founder, 'kp', 'staffRevoke', { email: alice })).status, 'revoked');
+      await refused(call(alice, 'kp', 'staffQueue'), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffLead', { contactId: tenant }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffNote', { contactId: tenant, body: 'after revocation', commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffCall', { contactId: tenant, outcome: 'connected', commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffAssign', { contactId: landlord, ownerUserId: aliceId, commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffMoveStage', { opportunityId: deal, stageId: stage.let, expectedRowVersion: 99, commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(bob, 'kp', 'staffAssign', { contactId: landlord, ownerUserId: aliceId, commandKey: key() }), 409, 'assignee_unavailable');
+      // Her history stays visible and named, to the founder and to Bob, who carries on with her contact.
+      for (const viewer of [founder, bob]) {
+        const seen = await call(viewer, 'kp', 'staffLead', { contactId: landlord });
+        const hers = seen.timeline.filter((t: any) => t.actor.userId === aliceId);
+        assert.equal(hers.length, 4);
+        assert.ok(hers.every((t: any) => t.actor.name === 'Alice Staff' && t.actor.status === 'revoked'));
+        assert.ok(!seen.members.some((m: any) => m.userId === aliceId), 'a revoked person is not offered as an assignee');
+      }
+      const tenantView = await call(bob, 'kp', 'staffLead', { contactId: tenant });
+      assert.deepEqual([tenantView.contact.owner.name, tenantView.contact.owner.status], ['Alice Staff', 'revoked']);
+      await call(bob, 'kp', 'staffAssign', { contactId: tenant, ownerUserId: bobId, commandKey: key() });
+      await call(bob, 'kp', 'staffNote', { contactId: tenant, body: 'Taken over from Alice', commandKey: key() });
+      const since = new Date(Date.now() - 86_400_000).toISOString(), until = new Date(Date.now() + 86_400_000).toISOString();
+      const report = await call(founder, 'kp', 'staffActivity', { from: since, to: until });
+      const total = (id: string) => report.totals.find((t: any) => t.actor.userId === id);
+      assert.deepEqual([total(aliceId).actor.status, total(aliceId).notes, total(aliceId).calls, total(aliceId).assignments], ['revoked', 2, 1, 2]);
+      assert.deepEqual([total(bobId).notes, total(bobId).calls, total(bobId).assignments], [2, 1, 2]);
+
+      // Nothing was queued or sent from KPUK.
+      const messages = await seed.query('SELECT count(*)::int AS n FROM app_private.ghq_crm_messages WHERE workspace_id=$1', [kp]);
+      assert.equal(messages.rows[0].n, 0);
+    } finally {
+      try {
+        await seed.query('SET ROLE r72_owner');
+        await seed.query('DELETE FROM app_private.ghq_crm_messages WHERE workspace_id=ANY($1::uuid[])', [[piuk, kp]]);
+        await seed.query('DELETE FROM app_private.ghq_crm_senders WHERE workspace_id=ANY($1::uuid[])', [[piuk, kp]]);
+        for (const table of ['communication_suppression_events', 'activities', 'opportunity_stage_history', 'tasks', 'opportunities', 'contact_points',
+          'contacts', 'command_receipts', 'outbox_events', 'pipeline_stages', 'pipelines', 'workspace_memberships'])
+          await seed.query(`DELETE FROM app.${table} WHERE workspace_id=ANY($1::uuid[])`, [[piuk, kp]]);
+        await seed.query('DELETE FROM app.organization_memberships WHERE organization_id=$1', [org]);
+        await seed.query('DELETE FROM app.workspaces WHERE organization_id=$1', [org]);
+        await seed.query('DELETE FROM app.organizations WHERE id=$1', [org]);
+        await seed.query('DELETE FROM app.users WHERE id=ANY($1::uuid[])', [[owner, ...created]]);
+      } finally { await seed.end(); }
+    }
+  });
