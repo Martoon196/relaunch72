@@ -124,6 +124,14 @@ test('signed Investor Brief intake commits once and appears in the Growth HQ Key
       [randomUUID(), workspaceId, anotherContact, anotherPhone]);
     const conflict = { ...fixture, eventId: randomUUID(), lead: { ...fixture.lead, phone: anotherPhone } };
     assert.deepEqual(await (await post(JSON.stringify(conflict))).json(), { eventId: conflict.eventId, status: 'needs_review' });
+    const dealCheck = { ...fixture, eventId: randomUUID(), type: 'kpuk.deal_check.submitted',
+      lead: { ...fixture.lead, email: `deal-check-${email}`, phone: null } };
+    const checked = await post(JSON.stringify(dealCheck));
+    assert.equal(checked.status, 200);
+    assert.deepEqual(await checked.json(), { eventId: dealCheck.eventId, status: 'accepted' });
+    const checkRows = await seed.query(`SELECT c.source, t.title FROM app.contacts c JOIN app.tasks t ON t.contact_id=c.id
+      WHERE c.workspace_id=$1 AND c.source='kpuk:deal_check'`, [workspaceId]);
+    assert.deepEqual(checkRows.rows, [{ source: 'kpuk:deal_check', title: 'Follow up KPUK Deal Check' }]);
     await seed.query("UPDATE app.workspace_memberships SET status='suspended',updated_at=clock_timestamp() WHERE workspace_id=$1 AND user_id=$2", [workspaceId, actorUserId]);
     assert.equal((await post(JSON.stringify({ ...fixture, eventId: randomUUID() }))).status, 503);
   } finally {

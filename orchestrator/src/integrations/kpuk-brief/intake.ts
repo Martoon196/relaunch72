@@ -11,6 +11,7 @@ export const KPUK_BRIEF_SOURCE = 'kpuk:investor_brief';
 export const KPUK_BRIEF_MAX_BYTES = 8 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const STRATEGIES = ['brr', 'hmo', 'flip', 'r2r', 'dev'];
+const DEAL_CHECK_SOURCE = 'kpuk:deal_check';
 
 export interface KpukBriefIntakeConfig {
   secret: string;
@@ -59,7 +60,7 @@ function budgetLabel(min: number | null, max: number | null): string | null {
 
 function parseBrief(body: Buffer) {
   const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
-  if (!record(value) || value.type !== 'kpuk.investor_brief.submitted' || !record(value.lead)
+  if (!record(value) || (value.type !== 'kpuk.investor_brief.submitted' && value.type !== 'kpuk.deal_check.submitted') || !record(value.lead)
       || typeof value.eventId !== 'string' || !UUID.test(value.eventId)
       || typeof value.occurredAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value.occurredAt)
       || new Date(value.occurredAt).toISOString() !== value.occurredAt) throw new Error('Invalid event');
@@ -81,13 +82,15 @@ function parseBrief(body: Buffer) {
   const timeline = optionalText(lead.timeline, 120);
   const financing = optionalText(lead.financing, 80);
   const strategies = lead.strategies.map((item: string) => item.toUpperCase()).join(', ');
+  const dealCheck = value.type === 'kpuk.deal_check.submitted';
+  const label = dealCheck ? 'KPUK Deal Check' : 'KPUK Investor Brief';
   const description = [
-    `KPUK Investor Brief #${lead.investorId} received ${value.occurredAt}`,
+    `${label} #${lead.investorId} received ${value.occurredAt}`,
     strategies && `Strategies: ${strategies}`, budget && `Budget: ${budget}`, areas && `Areas: ${areas}`,
     timeline && `Timeline: ${timeline}`, financing && `Financing: ${financing}`,
     rawPhone && !phone && `Check number from the form: ${rawPhone}`,
   ].filter(Boolean).join('\n');
-  return { eventId: value.eventId.toLowerCase(), displayName, points, description };
+  return { eventId: value.eventId.toLowerCase(), displayName, points, description, label, source: dealCheck ? DEAL_CHECK_SOURCE : KPUK_BRIEF_SOURCE };
 }
 
 function authentic(secret: string, timestamp: unknown, signature: unknown, body: Buffer, now: number): boolean {
@@ -120,13 +123,13 @@ export function createKpukBriefIntake(config: KpukBriefIntakeConfig, transaction
       await commands.createLead(context, {
         commandKey,
         displayName: brief.displayName,
-        source: KPUK_BRIEF_SOURCE,
+        source: brief.source,
         ownerUserId: config.ownerUserId,
         contactPoints: brief.points,
         pipelineId: config.pipelineId,
         stageId: config.stageId,
-        opportunityName: `KPUK Investor Brief · ${brief.displayName}`.slice(0, 200),
-        task: { title: 'Follow up KPUK Investor Brief', description: brief.description, assigneeUserId: config.ownerUserId },
+        opportunityName: `${brief.label} · ${brief.displayName}`.slice(0, 200),
+        task: { title: `Follow up ${brief.label}`, description: brief.description, assigneeUserId: config.ownerUserId },
       });
       return { status: 200, body: { eventId, status: 'accepted' } };
     } catch (error) {
