@@ -40,6 +40,7 @@
     "founder:bootstrap": "tsx src/ops/property-predator-founder-bootstrap-cli.ts",
     "founder:reissue-setup": "tsx src/ops/property-predator-founder-setup-reissue-cli.ts",
     "snapshot:preview": "tsx src/legacy-import/property-predator-snapshot-preview-cli.ts",
+    "snapshot:import-plan": "tsx src/legacy-import/property-predator-import-plan-cli.ts",
     "stripe:setup": "tsx src/server/setup.ts",
     "db:migrate": "node --import ./test/windows-node24-shim.mjs --import tsx src/db/migrate.ts",
     "db:check": "node --import ./test/windows-node24-shim.mjs --import tsx src/db/migrate.ts --check"
