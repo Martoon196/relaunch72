@@ -32,3 +32,14 @@ export const GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM = 'f57f541d77f720ad15fb046307
  */
 export const GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION = '0163_group_hq_staff_email_review.sql';
 export const GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM = 'e25a80ead60740931ea6facb1c8f3ae32322b542013befca61a0d800f67af742';
+
+/**
+ * 0164 migration identity: a customer's email reply to a staff email reaches the right lead's staff timeline, matched only
+ * by a reference to one of the brand's own staff emails (its Message-ID header), addressed to that email's sender and sent
+ * from the address it went to; anything else is kept unattached for the owner to review. The order is 0164 first, then
+ * this build: a 163-file build that contains the successor bridge in runtime-readiness.ts stays ready after the exact 0164
+ * (it never reads the new table, and it answers inbound payloads as before). If another branch lands a 0164 first, rename
+ * the .sql file, update the filename here, re-pin the checksum and re-run the migration contract and readiness tests.
+ */
+export const GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION = '0164_group_hq_staff_email_replies.sql';
+export const GROUP_HQ_STAFF_EMAIL_REPLIES_CHECKSUM = 'cf6872286f1d8ee3b40e12887f4b512967882c690c6955270906c5cbf786e5fa';

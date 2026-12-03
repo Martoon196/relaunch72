@@ -1562,6 +1562,9 @@ export async function buildPgPortalPlatform(
         // 0162: a bounce, complaint or provider unsubscribe on a stored connection's transactional stream, authenticated by
         // that connection's own webhook, reaches the staff message it names (whatever the mode: mail already sent still bounces).
         if (emailBounceHandling) emailBounces.setStaffBounces({ stream: STAFF_EMAIL_STREAM, record: input => staffEmail.recordBounce(input) });
+        // 0164: a customer's reply that Postmark's inbound webhook posts to a stored connection's own address (the same
+        // authenticated source) reaches the staff timeline when it names one of that brand's staff emails. It sends nothing.
+        if (emailBounceHandling) emailBounces.setStaffInbound({ record: input => staffEmail.receive(input.workspaceId, input.payload, input.rawBody) });
         if (mode !== 'off') {
           const sweep = (): void => { for (const brand of brands) if (workspaces[brand]) void staffEmail.sweep(workspaces[brand]!).catch(() => undefined); };
           const timer = setInterval(sweep, 60_000);

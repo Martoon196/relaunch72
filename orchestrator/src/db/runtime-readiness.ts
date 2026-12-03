@@ -19,7 +19,8 @@ import { MHP_BOOK_CRM_MIGRATION, MHP_BOOK_CRM_CHECKSUM } from './mhp-book-crm-sc
 import { GROUP_HQ_STAFF_MIGRATION, GROUP_HQ_STAFF_CHECKSUM } from './group-hq-staff-schema.js';
 import { GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION,
   GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM, GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION,
-  GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM } from './group-hq-staff-email-schema.js';
+  GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM, GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION,
+  GROUP_HQ_STAFF_EMAIL_REPLIES_CHECKSUM } from './group-hq-staff-email-schema.js';
 import {
   DEFAULT_MIGRATIONS_DIR,
   discoverMigrations,
@@ -365,6 +366,12 @@ export async function assertRuntimeSchemaCurrent(
       && migrations[161]?.checksum===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION);
+  // And again: a 163-file build stays ready after the exact additive 164 (customer replies; a 163 build never reads its
+  // table and answers an inbound payload as before). It helps only a 163-file build that contains this code.
+  if (migrations.length===163 && migrations[162]?.filename===GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION
+      && migrations[162]?.checksum===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REPLIES_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION);
   validateAppliedState(migrations, applied);
   const pending = migrations.filter((migration) => !applied.has(migration.filename));
   if(methodSchemaBridgeAllowed(migrations,applied,env))return;

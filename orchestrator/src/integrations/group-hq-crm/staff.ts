@@ -133,9 +133,9 @@ export class RecordingTestTransport implements StaffMessageTransport {
 export const STAFF_ACTIONS = new Set(['staffWhoAmI', 'staffQueue', 'staffLead', 'staffNote', 'staffCall', 'staffAssign',
   'staffMoveStage', 'staffAppointment', 'staffUpdateContact', 'staffSend', 'staffActivity', 'staffCreateTask', 'staffCompleteTask',
   'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus',
-  'staffEmailReviews', 'staffEmailReviewClose']);
+  'staffEmailReviews', 'staffEmailReviewClose', 'staffEmailInbound']);
 const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus',
-  'staffEmailReviews', 'staffEmailReviewClose']);
+  'staffEmailReviews', 'staffEmailReviewClose', 'staffEmailInbound']);
 /** The only outcome an owner can record for a review: nothing on this path can say an unconfirmed email was delivered. */
 const REVIEW_OUTCOMES = new Set(['unconfirmed']);
 const SENDER_TRANSPORTS = new Set(['test', 'postmark_connection']);
@@ -235,6 +235,7 @@ export class GroupHqStaffCrm {
               .map(s => ({ id: s.id, label: s.label, address: s.address, transport: s.transport, status: s.status, onConnectionDomain: false })) }) };
         }
         case 'staffEmailReviews': return { ...base, ...(await this.emailReviews(context)) };
+        case 'staffEmailInbound': return { ...base, ...(await this.emailInbound(context, input)) };
         case 'staffEmailReviewClose': return { ...base, ...(await this.closeEmailReview(context, input, actor)) };
         case 'senderSetStatus': return await this.run(context, async tx => {
           await tx.query('SELECT app_private.ghq_sender_set_status($1::uuid,$2)', [uuid(input.senderId), text(input.status, 20)]);
@@ -406,6 +407,9 @@ export class GroupHqStaffCrm {
             owner: a.activity_type === 'crm.contact.assigned' ? { from: person(byId, meta.fromOwnerUserId as string | null),
               to: person(byId, meta.toOwnerUserId as string | null) } : null,
             task: a.task_id ? taskById.get(a.task_id as string) ?? null : null,
+            // A customer's email reply (0164) names the staff email it answers.
+            replyTo: a.activity_type === 'crm.message.received' && typeof meta.inReplyToMessageId === 'string'
+              ? replyToView(messageById.get(meta.inReplyToMessageId), meta.inReplyToMessageId, byId) : null,
             details: pickDetails(meta) };
         }),
         messages: messages.map(m => ({ id: m.id, direction: m.direction, channel: m.channel, status: m.status, body: m.body,
@@ -573,6 +577,32 @@ export class GroupHqStaffCrm {
   }
 
   /**
+   * The brand's customer email replies (0164) for its owner: 'unmatched' ones (kept for review: no reference to one of the
+   * brand's staff emails, or one that does not fit) or 'matched' ones (on a lead). Each says who it is from, to which
+   * address, what it says and, when it names one of the brand's staff emails, which email, to whom and who sent it.
+   */
+  private async emailInbound(context: DatabaseRequestContext, input: Record<string, unknown>) {
+    const outcome = input.outcome == null ? 'unmatched' : text(input.outcome, 20);
+    if (outcome !== 'unmatched' && outcome !== 'matched') throw new StaffCrmError(400, 'invalid_request');
+    return this.run(context, async tx => {
+      const rows = (await tx.query<Record<string, unknown>>('SELECT * FROM app_private.ghq_email_inbound($1, 100)', [outcome])).rows;
+      const byId = new Map((await this.members(tx)).map(m => [m.user_id, m]));
+      const ids = [...new Set(rows.flatMap(r => [r.contact_id, r.replied_contact_id]).filter((v): v is string => typeof v === 'string'))];
+      const names = new Map(ids.length ? (await tx.query<{ id: string; display_name: string | null }>(
+        'SELECT id, display_name FROM app.contacts WHERE workspace_id=app_private.current_workspace_id() AND id=ANY($1::uuid[])', [ids])).rows
+        .map(c => [c.id, c.display_name]) : []);
+      const contact = (id: unknown) => typeof id === 'string' ? { id, name: names.get(id) ?? null } : null;
+      return { outcome, replies: rows.map(r => ({ id: r.id, outcome: r.outcome, reason: r.reason ?? null,
+        from: { address: r.from_address, name: r.from_name ?? null }, to: r.recipients ?? [], subject: r.subject ?? null, body: r.body,
+        attachments: Number(r.attachments ?? 0), receivedAt: iso(r.received_at), recordedAt: iso(r.created_at),
+        contact: contact(r.contact_id), messageId: r.message_id ?? null,
+        repliedTo: r.replied_message_id ? { messageId: r.replied_message_id, contact: contact(r.replied_contact_id), subject: r.replied_subject ?? null,
+          at: iso(r.replied_at), sentBy: person(byId, r.replied_by_user_id as string | null),
+          sender: { label: r.sender_label ?? null, address: r.sender_address ?? null } } : null })) };
+    });
+  }
+
+  /**
    * Closes the review of one held email as 'unconfirmed', with the owner's reason (0163). The message is not changed:
    * it is never sent again, and the provider's own records still settle it if they arrive. Same key: replayed.
    */
@@ -730,6 +760,11 @@ function deliveryView(message: Record<string, unknown>, detail?: Record<string, 
     failureCode: detail.failure_code ?? null, providerMessageId: detail.provider_message_id ?? null, acceptedAt: iso(detail.accepted_at),
     deliveredAt: iso(detail.delivered_at),
     events: events.map(e => ({ attempt: Number(e.attempt ?? 0), kind: e.kind, code: e.code ?? null, detail: e.detail ?? null, at: e.at ?? null })) };
+}
+/** The staff email a reply answers: its subject, when it was queued and who sent it (null fields when it is not this contact's). */
+function replyToView(m: Record<string, unknown> | undefined, id: string, members: Map<string, Member>) {
+  return { messageId: id, subject: m?.subject ?? null, at: m ? iso(m.created_at) : null,
+    sentBy: m?.queued_by_user_id ? person(members, m.queued_by_user_id as string) : null };
 }
 /** A closed review as the desk shows it: the outcome, the owner's reason, who closed it and when. */
 function reviewView(r: Record<string, unknown>, members: Map<string, Member>) {

@@ -143,6 +143,67 @@ delivery state.
 Release order: apply 0163 first (a 0162 build stays ready on it), then deploy
 this build.
 
+### Customer replies (0164)
+
+Every staff email is sent with its own `Message-ID` header,
+`<ghq-{message id}@{sender's domain}>`. Postmark documents setting a custom
+`Message-ID` through the send API's `Headers`. The message id is a random UUID
+that only the recipient's copy carries. A reply names it in `In-Reply-To` or
+`References`.
+
+**Where replies arrive.** Postmark's inbound webhook posts each reply to the
+brand's existing connection address:
+`POST /api/provider-webhooks/postmark/conn-<workspace hex>`. It uses the same
+Basic user and secret as the bounce webhooks. The workspace is always the
+authenticated source's, never anything the email says. Only a workspace of a
+Group HQ staff CRM brand records replies. Inbound bodies are read up to 10 MB
+(attachments arrive inline); a larger one is refused, and Postmark retries it
+and then shows it as an inbound error.
+
+**When a reply is attached to a lead** (`ghq_email_inbound_record`, the
+webhook's worker context only). All of these must hold in that workspace:
+
+- a reference names one of this workspace's own staff emails that was handed
+  to the provider, on that email's sender's domain;
+- every such reference names the same contact (otherwise `ambiguous`);
+- the reply was addressed to that email's business sender (To, Cc or the
+  original recipient);
+- it came from the very address that email went to;
+- that contact detail and contact still exist and are not archived.
+
+It then becomes an inbound message from the same business sender and contact
+detail (so a staff reply leaves from the sender the customer wrote to), and a
+`crm.message.received` activity on the lead, by "Customer (inbound)". The lead
+timeline shows the reply text (Postmark's stripped reply, without the quoted
+email) and which staff email it answers, with its subject and who sent it.
+
+**Unmatched replies.** Anything else is kept unattached with its reason, and
+nothing is attached by a guess (not by the sender's address alone, nor by the
+subject). The reasons are:
+
+- `no_reference`: it names none of our staff emails;
+- `unknown_reference`: it names an id that is not this workspace's, was never
+  handed over, or is on another domain;
+- `ambiguous`;
+- `recipient_mismatch`;
+- `sender_mismatch`: for example, a forwarded email;
+- `contact_unavailable`.
+
+The owner sees unmatched and matched replies with `staffEmailInbound
+{outcome}`, and Group HQ shows the unmatched ones in its Inbox.
+
+**Retries.** Each provider inbound message is recorded once per workspace, by
+its provider id and by its own `Message-ID` header. A retried or re-processed
+delivery is answered `replayed` and writes nothing. Two concurrent deliveries
+record one.
+
+**Another brand.** A reply that reaches another brand's webhook is recorded
+there, unattached; it can never reach this brand's leads or this brand's list.
+
+Nothing here sends anything. Release order: apply 0164 first (a 0163 build
+stays ready on it and answers inbound payloads as before), then deploy this
+build.
+
 ### Bounces and complaints (0162)
 
 A staff email's bounce reaches the existing Postmark webhook:
@@ -206,6 +267,10 @@ Each sent email shows:
   answer, looked up, needs review, accepted, delivered, bounced, complaint,
   failed).
 
+A customer's reply (0164) shows as "Email reply received at <sender>", by
+"Customer (inbound)", with the reply text and the staff email it answers (its
+subject and who sent it). Staff answer it from the same business sender.
+
 ## Configuration
 
 | Setting | Default | Meaning |
@@ -228,6 +293,21 @@ Owner actions on the bridge:
 - `staffEmailReviews`: open and closed reviews of `needs_review` emails (0163).
 - `staffEmailReviewClose {messageId, outcome: "unconfirmed", reason,
   commandKey}`: close one review (0163).
+- `staffEmailInbound {outcome: "unmatched" | "matched"}`: the brand's customer
+  replies (0164).
+
+Inbound replies (live mailbox setup, per brand, in Postmark):
+
+- the server's inbound stream webhook set to the connection address above,
+  with the connection's Basic user and secret in the URL. Postmark's inbound
+  webhook documentation does not describe Basic auth; confirm it on the first
+  live test;
+- replies routed to the server's inbound stream: either forward the brand's
+  business mailbox (for example `hello@`) to the server's inbound address, or
+  point an inbound domain's MX at `inbound.postmarkapp.com` and use it as the
+  business sender. The `To` header must still show the business sender;
+- a first live check that Postmark keeps our `Message-ID` header on the sent
+  email and that the reply's `In-Reply-To` names it.
 
 ## What KPUK needs before live sending
 
@@ -258,5 +338,7 @@ could not be checked from this change. In order:
      that contains 0162;
    - apply 0163 first (a 0162 build stays ready on it), then deploy the build
      that contains 0163;
+   - apply 0164 first (a 0163 build stays ready on it), then deploy the build
+     that contains 0164;
    - set `GHQ_STAFF_EMAIL=stub` and send to a test address first;
    - then set `GHQ_STAFF_EMAIL=live`.

@@ -15,7 +15,7 @@ test('staff actions are a closed list and owner controls are refused to staff be
   let touched = 0;
   const runner: CrmTransactionRunner = { async run() { touched++; throw new Error('not reached'); } };
   const crm = new GroupHqStaffCrm(runner);
-  for (const action of ['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'staffEmailReviews', 'staffEmailReviewClose'])
+  for (const action of ['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'staffEmailReviews', 'staffEmailReviewClose', 'staffEmailInbound'])
     await refuses(crm.execute(action, {}, scope, staff, requestId), 403, 'owner_only');
   await refuses(crm.execute('staffDropTables', {}, scope, staff, requestId), 400, 'invalid_action');
   assert.equal(touched, 0);

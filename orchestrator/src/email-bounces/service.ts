@@ -29,6 +29,14 @@ export type EmailCounterSink = (input: { readonly workspaceId: string; readonly 
  * one the event names). It answers what it did ('recorded', 'replayed', 'not_found', 'mismatch') and throws when it could
  * not record (the webhook then asks Postmark to retry).
  */
+/**
+ * Where a Postmark inbound message (a customer's reply) on a stored connection goes (0164). The workspace is the
+ * authenticated source's. Throws when it could not record, and the webhook then asks Postmark to retry.
+ */
+export interface StaffEmailInboundSink {
+  record(input: { readonly workspaceId: string; readonly payload: unknown; readonly rawBody: Uint8Array }):
+    Promise<{ readonly outcome: string; readonly reason: string | null; readonly replayed: boolean }>;
+}
 export interface StaffEmailBounceSink {
   readonly stream: string;
   record(input: { readonly workspaceId: string; readonly messageId: string; readonly providerMessageId: string | null; readonly email: string;
@@ -227,6 +235,10 @@ export class EmailBounceService {
   /** Staff email's bounces on stored connections (0162). Absent: that stream is ignored, exactly as before. */
   setStaffBounces(sink: StaffEmailBounceSink | null): void { this.staff = sink; }
   get staffBounces(): StaffEmailBounceSink | null { return this.staff; }
+  private inbound: StaffEmailInboundSink | null = null;
+  /** Customer replies to staff email on stored connections (0164). Absent: an inbound payload is answered as before. */
+  setStaffInbound(sink: StaffEmailInboundSink | null): void { this.inbound = sink; }
+  get staffInbound(): StaffEmailInboundSink | null { return this.inbound; }
 
   /**
    * Postmark's side of "This address works now": deletes the address's suppression on every stream of every source in

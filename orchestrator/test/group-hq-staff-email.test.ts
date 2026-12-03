@@ -142,7 +142,7 @@ test('confirm: a message the provider may have is only looked up, never sent; an
   const id = randomUUID();
   // Accepted earlier, but the provider's search lags: two empty answers, then found. No second send at any point.
   const stub = new StubStaffEmailProvider(); stub.indexDelay = 2;
-  await stub.send({ token: 't', stream: 'outbound', messageId: id, workspaceId: KP, from: 'a', fromName: 'a', replyTo: 'a', to: 'b', subject: 's', body: 'b' });
+  await stub.send({ token: 't', stream: 'outbound', messageId: id, workspaceId: KP, from: 'a', fromName: 'a', replyTo: 'a', to: 'b', subject: 's', body: 'b', rfcMessageId: '<ghq-x@a>' });
   for (const expected of ['not_found', 'not_found']) {
     const lagging = transport({ provider: stub, claim: claimRow({ outcome: 'confirm', attempt_no: 1 }) });
     assert.deepEqual(await lagging.t.dispatch(KP, id), { status: 'unconfirmed', code: expected });
@@ -174,6 +174,7 @@ test('a claim that is refused, busy or already settled hands nothing over', asyn
 
 test('the Postmark provider refuses a reserved test address before any request', async () => {
   const result = await new PostmarkStaffEmailProvider().send({ token: 'x', stream: 'outbound', messageId: randomUUID(), workspaceId: KP,
-    from: 'hello@kpuk.example.com', fromName: 'KPUK', replyTo: 'hello@kpuk.example.com', to: 'lead@example.test', subject: 's', body: 'b' });
+    from: 'hello@kpuk.example.com', fromName: 'KPUK', replyTo: 'hello@kpuk.example.com', to: 'lead@example.test', subject: 's', body: 'b',
+    rfcMessageId: '<ghq-x@kpuk.example.com>' });
   assert.deepEqual(result, { kind: 'rejected', code: 'reserved_address', detail: 'Reserved test address: nothing was sent.' });
 });

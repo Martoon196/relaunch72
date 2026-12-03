@@ -39,6 +39,7 @@ import type { EmailProtectionStore, SendingConfig } from '../../email-protection
 import { sendingPlan, type SendingPlan } from '../../email-protection/sending.js';
 import { isReservedEmailAddress } from '../../email-bounces/undeliverable.js';
 import type { StaffMessageTransport, StaffOutbound, StaffDeliveryOutcome } from './staff.js';
+import { readPostmarkInbound, type StaffInboundEmail } from './staff-email-inbound.js';
 
 export type StaffEmailMode = 'off' | 'stub' | 'live';
 export const STAFF_EMAIL_TRANSPORT = 'postmark_connection';
@@ -63,6 +64,12 @@ export const emailDomain = (address: string | null | undefined): string | null =
   const at = (address ?? '').trim().toLowerCase().lastIndexOf('@');
   return at > 0 ? (address ?? '').trim().toLowerCase().slice(at + 1) || null : null;
 };
+/**
+ * The Message-ID header a staff email is sent with: <ghq-{message id}@{sender's domain}>. The message id is a random UUID
+ * that only the recipient's copy carries; a reply names it in In-Reply-To or References (0164).
+ */
+export const staffEmailMessageId = (messageId: string, fromAddress: string): string =>
+  `<ghq-${messageId.toLowerCase()}@${emailDomain(fromAddress) ?? 'invalid'}>`;
 const backoff = (attempt: number): number => RETRY_WAIT_SECONDS[Math.min(Math.max(attempt, 1), RETRY_WAIT_SECONDS.length) - 1]!;
 const code = (value: string): string => value.toLowerCase().replace(/[^a-z_]/gu, '_').slice(0, 40) || 'provider_error';
 
@@ -73,6 +80,8 @@ export interface ProviderSend {
   readonly token: string; readonly stream: string; readonly messageId: string; readonly workspaceId: string;
   readonly from: string; readonly fromName: string; readonly replyTo: string; readonly to: string;
   readonly subject: string; readonly body: string;
+  /** The email's own Message-ID header (staffEmailMessageId): a reply names it, and 0164 matches the reply by it. */
+  readonly rfcMessageId: string;
 }
 export type ProviderSendResult =
   | { readonly kind: 'accepted'; readonly providerMessageId: string }
@@ -177,7 +186,7 @@ export class PostmarkStaffEmailProvider implements StaffEmailProvider {
       answer = await postmarkRequest('POST', '/email', input.token, {
         From: `${JSON.stringify(input.fromName.replace(/["\r\n]/gu, ''))} <${input.from}>`, To: input.to, ReplyTo: input.replyTo,
         Subject: input.subject, TextBody: input.body, MessageStream: input.stream, TrackOpens: false, TrackLinks: 'None',
-        Metadata: { ghq_message_id: input.messageId } });
+        Metadata: { ghq_message_id: input.messageId }, Headers: [{ Name: 'Message-ID', Value: input.rfcMessageId }] });
     } catch (error) {
       const failure = error as HttpError;
       return failure.sent ? { kind: 'unknown', detail: failure.detail } : { kind: 'transient', detail: failure.detail };
@@ -334,7 +343,8 @@ export class StaffEmailTransport implements StaffMessageTransport {
       return { status: 'busy', code: 'lease_lost' };
     }
     const outcome = await provider.send({ token: plan.token, stream: STAFF_EMAIL_STREAM, messageId, workspaceId, from: claim.from_address!, fromName: claim.from_label!,
-      replyTo: claim.from_address!, to, subject: claim.mail_subject ?? '(no subject)', body: claim.mail_body! })
+      replyTo: claim.from_address!, to, subject: claim.mail_subject ?? '(no subject)', body: claim.mail_body!,
+      rfcMessageId: staffEmailMessageId(messageId, claim.from_address!) })
       .catch((): ProviderSendResult => ({ kind: 'unknown', detail: 'The provider call failed unexpectedly.' }));
     this.log({ messageId, attempt, outcome: outcome.kind });
     // The provider may have it: the reservation stays counted and the message is only looked up from now on.
@@ -383,6 +393,38 @@ export class StaffEmailTransport implements StaffMessageTransport {
     const outcome = rows[0]!.value;
     this.log({ messageId: input.messageId, outcome: `bounce_${outcome}`, kind: input.kind });
     return outcome;
+  }
+
+  /**
+   * One customer reply that a brand's own Postmark inbound webhook authenticated (0164). workspaceId is the authenticated
+   * source's workspace, never anything the email says. 0164 attaches it to a lead only by a reference to one of this
+   * workspace's own staff emails, addressed to that email's sender and from the address it went to; anything else is kept
+   * unattached for the owner to review. A retried delivery is 'replayed' and writes nothing. Sends nothing.
+   */
+  /**
+   * The webhook's side: a Postmark inbound payload on a brand's own connection. Only a workspace of a Group HQ staff CRM
+   * brand records replies; anything unreadable, or for another workspace, is 'ignored' and nothing is written.
+   */
+  async receive(workspaceId: string, payload: unknown, rawBody: Uint8Array): Promise<{ outcome: string; reason: string | null; replayed: boolean }> {
+    const known = Object.values(this.input.workspaces).some(ws => ws.toLowerCase() === workspaceId.toLowerCase());
+    const email = known ? readPostmarkInbound(payload, rawBody) : null;
+    if (!email) {
+      this.log({ outcome: 'inbound_ignored', reason: known ? 'unreadable' : 'not_staff_workspace' });
+      return { outcome: 'ignored', reason: known ? 'unreadable' : 'not_staff_workspace', replayed: false };
+    }
+    return this.recordInbound(workspaceId, email);
+  }
+
+  async recordInbound(workspaceId: string, email: StaffInboundEmail): Promise<{ outcome: string; reason: string | null; replayed: boolean }> {
+    if (!UUID.test(workspaceId)) return { outcome: 'ignored', reason: null, replayed: false };
+    const context = workerDatabaseContext({ workspaceId, requestId: randomUUID() });
+    const rows = await this.tx<{ outcome: string; reason: string | null; replayed: boolean; message_id: string | null }>(context,
+      'SELECT * FROM app_private.ghq_email_inbound_record($1,$2,$3,$4,$5,$6::text[],$7,$8,$9,$10::text[],$11::timestamptz)',
+      [email.providerInboundId, email.payloadHash, email.rfcMessageId, email.from, email.fromName, [...email.recipients],
+        email.subject, email.body, email.attachments, [...email.refs], email.receivedAt]);
+    const row = rows[0]!;
+    this.log({ outcome: `inbound_${row.outcome}`, reason: row.reason, replayed: row.replayed, messageId: row.message_id });
+    return { outcome: row.outcome, reason: row.reason, replayed: row.replayed };
   }
 
   /** Delivery for one accepted message: delivered, bounced, or still pending. */
