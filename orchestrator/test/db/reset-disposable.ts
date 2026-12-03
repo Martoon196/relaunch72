@@ -47,6 +47,7 @@ const APP_ROLES = [
   'r72_founder_pilot_evidence_command',
   'r72_founder_pilot_evidence_definer',
   'r72_founder_pilot_prep_definer',
+  'r72_ghq_staff_definer',
   'r72_growth_projector_definer',
   'r72_identity_command',
   'r72_import_command',

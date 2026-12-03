@@ -10,6 +10,7 @@ import { EMAIL_PROTECTION_CHECKSUM, EMAIL_PROTECTION_MIGRATION } from '../../src
 import { EMAIL_ALLOWLIST_CHECKSUM, EMAIL_ALLOWLIST_MIGRATION } from '../../src/db/email-allowlist-schema.js';
 import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-schema.js';
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
+import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
 import assert from 'node:assert/strict';
 import { CREATIVE_STUDIO_CHECKSUM } from '../../src/db/creative-studio-schema.js';
 import { createHash } from 'node:crypto';
@@ -176,6 +177,7 @@ const migration156Url = new URL('../../src/db/migrations/0156_email_sending_prot
 const migration157Url = new URL('../../src/db/migrations/0157_email_connect_allowlist.sql', import.meta.url);
 const migration158Url = new URL('../../src/db/migrations/0158_affiliate_studio.sql', import.meta.url);
 const migration159Url = new URL('../../src/db/migrations/0159_mhp_book_crm.sql', import.meta.url);
+const migration160Url = new URL('../../src/db/migrations/0160_group_hq_staff_crm.sql', import.meta.url);
 
 /** Frozen on the completed run; the 131-compatible bridge admits exactly this applied row. */
 const SEO_BLOG_SOCIAL_PROMOTION_CHECKSUM = '6a413abf1e1f04c7ce7cfa181c2ee6c7ced7b0155fcc2c4106ff860c98fa03cb';
@@ -774,6 +776,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     { filename: EMAIL_ALLOWLIST_MIGRATION, version: 157 },
     { filename: AFFILIATE_MIGRATION, version: 158 },
     { filename: MHP_BOOK_CRM_MIGRATION, version: 159 },
+    { filename: GROUP_HQ_STAFF_MIGRATION, version: 160 },
   ]);
   const sources = [
     (await readFile(migration7Url, 'utf8')).replace(/\r\n?/g, '\n'),
@@ -929,6 +932,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     (await readFile(migration157Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration158Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration159Url, 'utf8')).replace(/\r\n?/g, '\n'),
+    (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n'),
   ];
   // A source list shorter than the discovered tail would hash `undefined` and
   // pass nothing; make the pairing itself an assertion.
@@ -956,6 +960,7 @@ test('bundled migration discovery orders and checksums through source refresh re
   assert.equal(tail.find(m=>m.version===157)?.checksum, EMAIL_ALLOWLIST_CHECKSUM);
   assert.equal(tail.find(m=>m.version===158)?.checksum, AFFILIATE_CHECKSUM);
   assert.equal(tail.find(m=>m.version===159)?.checksum, MHP_BOOK_CRM_CHECKSUM);
+  assert.equal(tail.find(m=>m.version===160)?.checksum, GROUP_HQ_STAFF_CHECKSUM);
   for (const [index, migration] of tail.entries()) {
     assert.equal(migration!.checksum, createHash('sha256').update(sources[index]!, 'utf8').digest('hex'));
   }
@@ -2091,4 +2096,26 @@ test('0157 changes only the Property Predator pins of 0155/0156, under one short
   assert.match(sql, /GRANT SELECT,INSERT ON app_private\.email_connect_allowlist_events TO r72_email_allowlist_definer;/u);
   assert.doesNotMatch(sql, /GRANT [^;]*(?:UPDATE|DELETE)[^;]* ON app_private\.email_connect_allowlist_events/u);
   assert.doesNotMatch(sql, /GRANT [^;]* ON app_private\.email_connect_allowlist(?:_events)? TO r72_email_connection_definer/u, 'the 0155 definer gains no table grant');
+});
+
+test('0160 named staff: additive, definer-only, test transport only, and opt-outs checked inside the queue', async () => {
+  const raw = (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n');
+  const sql = normalise(raw);
+  assert.equal(createHash('sha256').update(raw, 'utf8').digest('hex'), GROUP_HQ_STAFF_CHECKSUM);
+  assert.doesNotMatch(sql, /\b(DROP|TRUNCATE|DELETE FROM|ALTER TABLE app\.)/i, 'nothing existing is dropped, deleted or altered');
+  const definers = (sql.match(/SECURITY DEFINER/g) ?? []).length;
+  assert.equal(definers, 11);
+  assert.equal((sql.match(/SECURITY DEFINER SET search_path=pg_catalog/g) ?? []).length, definers);
+  assert.match(sql, /transport text NOT NULL DEFAULT 'test' CHECK \(transport IN \('test'\)\)/);
+  assert.match(sql, /REVOKE ALL ON FUNCTION app_private\.ghq_staff_actor\(text,uuid\)/);
+  // The membership written here is only ever 'sales', in the caller's current workspace, and never by a non-manager.
+  assert.match(sql, /WITH CHECK \(role='sales' AND status='active' AND workspace_id=app_private\.current_workspace_id\(\)\)/);
+  assert.ok((sql.match(/can_manage_workspace\(v_caller, v_ws\)/g) ?? []).length >= 3);
+  // No password can be written for a user made here.
+  assert.match(sql, /GRANT INSERT \(id, email, display_name, status\) ON app\.users TO r72_ghq_staff_definer/);
+  assert.doesNotMatch(sql, /password_hash\)? ON app\.users/);
+  // The opt-out check runs inside the queue function, after a reply's sender and point are fixed.
+  const queue = sql.slice(sql.indexOf('CREATE FUNCTION app_private.ghq_message_queue'), sql.indexOf('CREATE FUNCTION app_private.ghq_message_settle_test'));
+  assert.ok(queue.indexOf("ghq:sender_mismatch") < queue.indexOf('ghq_point_blocked(p_point_id, v_sender.channel)'));
+  assert.ok(queue.indexOf('ghq_point_blocked(p_point_id, v_sender.channel)') < queue.indexOf('INSERT INTO app.activities'));
 });
