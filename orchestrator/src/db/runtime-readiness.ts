@@ -18,7 +18,8 @@ import { AFFILIATE_MIGRATION, AFFILIATE_CHECKSUM } from './affiliate-schema.js';
 import { MHP_BOOK_CRM_MIGRATION, MHP_BOOK_CRM_CHECKSUM } from './mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_MIGRATION, GROUP_HQ_STAFF_CHECKSUM } from './group-hq-staff-schema.js';
 import { GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION,
-  GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM } from './group-hq-staff-email-schema.js';
+  GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM, GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION,
+  GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM } from './group-hq-staff-email-schema.js';
 import {
   DEFAULT_MIGRATIONS_DIR,
   discoverMigrations,
@@ -358,6 +359,12 @@ export async function assertRuntimeSchemaCurrent(
       && migrations[160]?.checksum===GROUP_HQ_STAFF_EMAIL_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_EMAIL_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION);
+  // And again: a 162-file build stays ready after the exact additive 163 (the owner's review record; it never changes a
+  // message, and a 162 build never reads it). It helps only a 162-file build that contains this code.
+  if (migrations.length===162 && migrations[161]?.filename===GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION
+      && migrations[161]?.checksum===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION);
   validateAppliedState(migrations, applied);
   const pending = migrations.filter((migration) => !applied.has(migration.filename));
   if(methodSchemaBridgeAllowed(migrations,applied,env))return;

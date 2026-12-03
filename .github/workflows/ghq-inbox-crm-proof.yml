@@ -32,7 +32,7 @@ jobs:
       - run: npm --prefix orchestrator run typecheck
       - name: Bundled migration source and checksum contract
         working-directory: orchestrator
-        run: node --import tsx --test --test-name-pattern 'bundled migration discovery|0162' test/db/sql-contract.test.ts
+        run: node --import tsx --test --test-name-pattern 'bundled migration discovery|0162|0163' test/db/sql-contract.test.ts
       - name: Existing CRM neighbours and inbox command boundary
         working-directory: orchestrator
         run: node --import tsx --test test/group-hq-inbox-crm.test.ts test/crm-pg.test.ts test/portal-crm-pg-service.test.ts test/group-hq-crm-read.test.ts test/mhp-wa-owner-one-to-one.test.ts test/group-hq-staff-crm.test.ts test/group-hq-staff-email.test.ts test/email-connections.test.ts test/email-bounces.test.ts test/email-bounces-webhook.test.ts test/email-go-live-webhook.test.ts test/email-connect-eligibility.test.ts test/email-connect-allowlist.test.ts
@@ -50,7 +50,7 @@ jobs:
           TEST_DATABASE_URL: postgresql://ci_migrator:ci-owner-test-only@127.0.0.1:5432/relaunch72_test
           TEST_DATABASE_RESET_CONFIRM: reset-disposable-branch
           RELAUNCH72_DATABASE_INTEGRATION: explicit-disposable-run
-        run: node --import tsx --test --test-concurrency=1 test/db/group-hq-inbox-crm.integration.test.ts test/db/mhp-wa-direct-inbox.integration.test.ts test/db/mhp-wa-owner-one-to-one.integration.test.ts test/db/mhp-event-whatsapp.integration.test.ts test/db/group-hq-staff-crm.integration.test.ts test/db/group-hq-staff-email.integration.test.ts test/db/email-bounces.integration.test.ts test/db/email-sending-protection.integration.test.ts
+        run: node --import tsx --test --test-concurrency=1 test/db/group-hq-inbox-crm.integration.test.ts test/db/mhp-wa-direct-inbox.integration.test.ts test/db/mhp-wa-owner-one-to-one.integration.test.ts test/db/mhp-event-whatsapp.integration.test.ts test/db/group-hq-staff-crm.integration.test.ts test/db/group-hq-staff-email.integration.test.ts test/db/group-hq-staff-email-review.integration.test.ts test/db/email-bounces.integration.test.ts test/db/email-sending-protection.integration.test.ts
       - name: Signed WhatsApp transcript and messaging evidence under the web role
         working-directory: orchestrator
         env:

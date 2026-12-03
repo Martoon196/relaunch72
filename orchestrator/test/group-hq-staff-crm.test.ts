@@ -15,7 +15,7 @@ test('staff actions are a closed list and owner controls are refused to staff be
   let touched = 0;
   const runner: CrmTransactionRunner = { async run() { touched++; throw new Error('not reached'); } };
   const crm = new GroupHqStaffCrm(runner);
-  for (const action of ['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus'])
+  for (const action of ['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'staffEmailReviews', 'staffEmailReviewClose'])
     await refuses(crm.execute(action, {}, scope, staff, requestId), 403, 'owner_only');
   await refuses(crm.execute('staffDropTables', {}, scope, staff, requestId), 400, 'invalid_action');
   assert.equal(touched, 0);
@@ -39,6 +39,22 @@ test('database refusals from the 0160 functions become plain bridge answers, and
     scope, staff, requestId), 400, 'invalid_request');
   await refuses(new GroupHqStaffCrm(unused).execute('staffActivity', { from: '2026-01-01T00:00:00Z', to: '2028-01-01T00:00:00Z' },
     scope, staff, requestId), 400, 'invalid_request');
+});
+
+test('email review close (0163): only "unconfirmed" with a reason is accepted, before any database work; refusals keep their code', async () => {
+  const owner = { ...staff, canManage: true };
+  const unused: CrmTransactionRunner = { async run() { throw new Error('input should have been refused first'); } };
+  const close = { messageId: '5e6f7081-92a3-44b5-8d6e-7f8091021324', outcome: 'unconfirmed', reason: 'Called the contact; not received.', commandKey: 'r-1' };
+  for (const outcome of ['delivered', 'failed', 'sent', '', undefined])
+    await refuses(new GroupHqStaffCrm(unused).execute('staffEmailReviewClose', { ...close, outcome }, scope, owner, requestId), 400, 'invalid_request');
+  for (const reason of ['', '   ', undefined, 'x'.repeat(2001)])
+    await refuses(new GroupHqStaffCrm(unused).execute('staffEmailReviewClose', { ...close, reason }, scope, owner, requestId), 400, 'invalid_request');
+  await refuses(new GroupHqStaffCrm(unused).execute('staffEmailReviewClose', { ...close, messageId: 'nope' }, scope, owner, requestId), 400, 'invalid_request');
+  const failing = (message: string): CrmTransactionRunner => ({ async run() { throw new Error(message); } });
+  for (const code of ['review_not_open', 'review_closed', 'request_conflict'])
+    await refuses(new GroupHqStaffCrm(failing(`ghq:${code}`)).execute('staffEmailReviewClose', close, scope, owner, requestId), 409, code);
+  await refuses(new GroupHqStaffCrm(failing('ghq:not_found')).execute('staffEmailReviewClose', close, scope, owner, requestId), 404, 'not_found');
+  await refuses(new GroupHqStaffCrm(failing('ghq:forbidden')).execute('staffEmailReviewClose', close, scope, owner, requestId), 403, 'forbidden_scope');
 });
 
 test('the test transport records instead of sending, can be told to fail once, and keeps a bounded record', async () => {

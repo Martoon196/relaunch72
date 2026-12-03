@@ -92,11 +92,56 @@ sent, and an `unconfirmed` message is **never sent again automatically**.
 - After 24 hours unconfirmed, the hold reason becomes `needs_review` (one
   `review_needed` event). It is still looked up every 6 hours until 7 days,
   then no longer. Staff see "Needs review: check with the contact before
-  sending again". There is no owner action to resolve it yet.
+  sending again". The owner can close the review (0163, below).
 - Provider or connection unavailable → it stays unconfirmed and is looked up
   later.
 - Lookups do not count as attempts; repeated `not_found` lookups are recorded
   once, not on every check.
+
+### Owner review of `needs_review` (0163)
+
+The owner of the brand sees every held email whose hold reason is
+`needs_review` and that has not been reviewed (`staffEmailReviews`). Each one
+shows:
+
+- who sent it and the business sender;
+- the contact, address and subject;
+- when it was queued and when it was handed to Postmark (attempted);
+- what Postmark has confirmed: `none` (with the lookups so far, the last and
+  next lookup), `accepted`, `delivered`, `bounced`, `complained` or `failed`,
+  with the time and code. `delivered` is reported only for a message whose
+  state is `delivered` and that has a delivery time.
+
+The owner can close a review with `staffEmailReviewClose {messageId,
+outcome: "unconfirmed", reason, commandKey}`. `unconfirmed` is the only
+outcome: the owner cannot mark an email delivered or failed.
+
+`ghq_email_review_close` (owned by the 0160 definer role):
+
+- requires an owner or admin of the workspace (`ghq:forbidden` otherwise; a
+  member of staff gets 403 `owner_only` on the bridge first);
+- accepts only an outbound email of this workspace that is still unconfirmed
+  with hold reason `needs_review` (`review_not_open` otherwise, for example
+  once a late lookup found it);
+- writes one review row (outcome, reason, owner, owner's name, the message
+  state and lookups at that moment, when it was attempted), one lead activity
+  `crm.message.review_closed` and one `review_closed` event;
+- **never changes the message.** It is not sent again. 0162's lookups continue
+  on their schedule, so a late lookup, delivery or bounce still settles it,
+  and the owner's screen and the lead timeline then show that evidence beside
+  the review.
+
+Duplicates: the same command key and payload is answered `replayed` with the
+first result; the same key with another payload is `request_conflict`; a
+second close of the same email with a new key is `review_closed`. Two
+concurrent closes produce one review.
+
+On the lead timeline, the review appears as "Email review closed: unconfirmed"
+with the owner, the time and the reason, linked to the email and its current
+delivery state.
+
+Release order: apply 0163 first (a 0162 build stays ready on it), then deploy
+this build.
 
 ### Bounces and complaints (0162)
 
@@ -180,6 +225,9 @@ Owner actions on the bridge:
   brand's connection, or back to `test`.
 - `staffEmailStatus`: whether the brand's connection would send now, its
   domain, and which senders are on it.
+- `staffEmailReviews`: open and closed reviews of `needs_review` emails (0163).
+- `staffEmailReviewClose {messageId, outcome: "unconfirmed", reason,
+  commandKey}`: close one review (0163).
 
 ## What KPUK needs before live sending
 
@@ -208,5 +256,7 @@ could not be checked from this change. In order:
 6. **Deployment:**
    - apply 0162 first (a 0161 build stays ready on it), then deploy the build
      that contains 0162;
+   - apply 0163 first (a 0162 build stays ready on it), then deploy the build
+     that contains 0163;
    - set `GHQ_STAFF_EMAIL=stub` and send to a test address first;
    - then set `GHQ_STAFF_EMAIL=live`.

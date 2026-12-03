@@ -12,7 +12,8 @@ import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
 import { GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM,
-  GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
+  GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION, GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM,
+  GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
 import assert from 'node:assert/strict';
 import { CREATIVE_STUDIO_CHECKSUM } from '../../src/db/creative-studio-schema.js';
 import { createHash } from 'node:crypto';
@@ -182,6 +183,7 @@ const migration159Url = new URL('../../src/db/migrations/0159_mhp_book_crm.sql',
 const migration160Url = new URL('../../src/db/migrations/0160_group_hq_staff_crm.sql', import.meta.url);
 const migration161Url = new URL('../../src/db/migrations/0161_group_hq_staff_email.sql', import.meta.url);
 const migration162Url = new URL('../../src/db/migrations/0162_group_hq_staff_email_confirm.sql', import.meta.url);
+const migration163Url = new URL('../../src/db/migrations/0163_group_hq_staff_email_review.sql', import.meta.url);
 
 /** Frozen on the completed run; the 131-compatible bridge admits exactly this applied row. */
 const SEO_BLOG_SOCIAL_PROMOTION_CHECKSUM = '6a413abf1e1f04c7ce7cfa181c2ee6c7ced7b0155fcc2c4106ff860c98fa03cb';
@@ -783,6 +785,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     { filename: GROUP_HQ_STAFF_MIGRATION, version: 160 },
     { filename: GROUP_HQ_STAFF_EMAIL_MIGRATION, version: 161 },
     { filename: GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION, version: 162 },
+    { filename: GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION, version: 163 },
   ]);
   const sources = [
     (await readFile(migration7Url, 'utf8')).replace(/\r\n?/g, '\n'),
@@ -941,6 +944,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration161Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration162Url, 'utf8')).replace(/\r\n?/g, '\n'),
+    (await readFile(migration163Url, 'utf8')).replace(/\r\n?/g, '\n'),
   ];
   // A source list shorter than the discovered tail would hash `undefined` and
   // pass nothing; make the pairing itself an assertion.
@@ -971,6 +975,7 @@ test('bundled migration discovery orders and checksums through source refresh re
   assert.equal(tail.find(m=>m.version===160)?.checksum, GROUP_HQ_STAFF_CHECKSUM);
   assert.equal(tail.find(m=>m.version===161)?.checksum, GROUP_HQ_STAFF_EMAIL_CHECKSUM);
   assert.equal(tail.find(m=>m.version===162)?.checksum, GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM);
+  assert.equal(tail.find(m=>m.version===163)?.checksum, GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM);
   for (const [index, migration] of tail.entries()) {
     assert.equal(migration!.checksum, createHash('sha256').update(sources[index]!, 'utf8').digest('hex'));
   }
@@ -2218,4 +2223,45 @@ test('0162 staff email confirm: a message the provider may have is never sent ag
   assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.ghq_email_dispatch_handover\(uuid,uuid\), app_private\.ghq_email_bounce_record\(uuid,text,text,text,text,timestamptz,text\) TO r72_crm_command;/);
   assert.doesNotMatch(sql, /TO r72_web/);
   assert.doesNotMatch(sql, /GRANT [^;]*(DELETE|TRUNCATE|UPDATE)[^;]* ON app\./, 'no update or delete on any app table');
+});
+
+test('0163 staff email review: the owner closes a held email as unconfirmed beside it; the message is never changed', async () => {
+  const raw = (await readFile(migration163Url, 'utf8')).replace(/\r\n?/g, '\n');
+  const sql = normalise(raw);
+  assert.equal(createHash('sha256').update(raw, 'utf8').digest('hex'), GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM);
+  assert.doesNotMatch(sql, /\b(DROP TABLE|DROP FUNCTION|DROP POLICY|TRUNCATE|DELETE FROM|ALTER TABLE app\.|ALTER POLICY|CREATE OR REPLACE FUNCTION)/i,
+    'nothing is dropped, deleted or replaced; no app table or existing policy is altered');
+  // One CHECK is dropped and re-added wider: the 0162 history kinds plus 'review_closed'.
+  assert.deepEqual([...sql.matchAll(/DROP CONSTRAINT (\w+)/g)].map(m => m[1]), ['ghq_crm_message_events_kind_check']);
+  assert.match(sql, /CHECK \(kind IN \('claimed','held','provider_accepted','reconciled', 'retry_scheduled','outcome_unknown','failed','delivered','bounced','looked_up','review_needed','complained','review_closed'\)\)/);
+  // The message table is never written: no UPDATE of it anywhere, and no new column grant on it.
+  assert.doesNotMatch(sql, /UPDATE app_private\.ghq_crm_messages/);
+  assert.doesNotMatch(sql, /ON app_private\.ghq_crm_messages TO/);
+  // A review: one per message, outcome 'unconfirmed' only, written once (select and insert, never update or delete).
+  assert.match(sql, /outcome text NOT NULL CHECK \(outcome IN \('unconfirmed'\)\)/);
+  assert.match(sql, /UNIQUE \(workspace_id, message_id\), UNIQUE \(workspace_id, command_key\)/);
+  assert.match(sql, /GRANT SELECT, INSERT ON app_private\.ghq_crm_message_reviews TO r72_ghq_staff_definer;/);
+  assert.match(sql, /ALTER TABLE app_private\.ghq_crm_message_reviews FORCE ROW LEVEL SECURITY;/);
+  // Three new definer functions, each pinning its search path and owned by the 0160 definer role.
+  assert.deepEqual([...sql.matchAll(/CREATE FUNCTION app_private\.(\w+)\(/g)].map(m => m[1]).sort(),
+    ['ghq_email_review_close', 'ghq_email_reviews', 'ghq_message_reviews']);
+  const definers = (sql.match(/SECURITY DEFINER/g) ?? []).length;
+  assert.equal(definers, 3);
+  assert.equal((sql.match(/SECURITY DEFINER SET search_path=pg_catalog/g) ?? []).length, definers);
+  assert.match(sql, /SET LOCAL ROLE r72_ghq_staff_definer; CREATE FUNCTION app_private\.ghq_email_review_close\(/, 'owned by the 0160 definer role');
+  const between = (from: string, to: string) => sql.slice(sql.indexOf(from), sql.indexOf(to));
+  // Close and list: a manager of the current workspace only; close: a held message of this workspace, once.
+  const close = between('CREATE FUNCTION app_private.ghq_email_review_close', 'CREATE FUNCTION app_private.ghq_email_reviews');
+  const list = between('CREATE FUNCTION app_private.ghq_email_reviews', 'CREATE FUNCTION app_private.ghq_message_reviews');
+  for (const body of [close, list]) assert.match(body, /IF v_ws IS NULL OR v_caller IS NULL OR NOT app_private\.can_manage_workspace\(v_caller, v_ws\) THEN RAISE EXCEPTION 'ghq:forbidden'/);
+  assert.match(close, /p_outcome IS DISTINCT FROM 'unconfirmed'/);
+  assert.match(close, /WHERE m\.workspace_id=v_ws AND m\.id=p_message_id AND m\.direction='outbound' AND m\.channel='email' FOR UPDATE/);
+  assert.match(close, /RAISE EXCEPTION 'ghq:review_closed'/);
+  assert.match(close, /IF v_m\.status NOT IN \('unconfirmed','dispatching'\) OR v_m\.unconfirmed_since IS NULL OR v_m\.hold_reason IS DISTINCT FROM 'needs_review' THEN RAISE EXCEPTION 'ghq:review_not_open'/);
+  assert.match(close, /v_existing\.payload_hash<>p_payload_hash OR v_existing\.closed_by_user_id<>v_caller THEN RAISE EXCEPTION 'ghq:request_conflict'/);
+  assert.match(close, /'crm\.message\.review_closed', 'email', 'user', v_caller/, 'the timeline activity is written under the owner');
+  // Grants: close and list for the CRM command identity; the per-contact read also for the web role (lead timeline).
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.ghq_email_review_close\(text,bytea,uuid,text,text,text,text\), app_private\.ghq_email_reviews\(text,integer\) TO r72_crm_command;/);
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.ghq_message_reviews\(uuid\) TO r72_web, r72_crm_command;/);
+  assert.doesNotMatch(sql, /GRANT [^;]*(DELETE|TRUNCATE|UPDATE)[^;]* ON app/, 'no update or delete grant anywhere');
 });

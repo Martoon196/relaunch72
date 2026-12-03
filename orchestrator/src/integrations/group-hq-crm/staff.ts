@@ -132,8 +132,12 @@ export class RecordingTestTransport implements StaffMessageTransport {
 
 export const STAFF_ACTIONS = new Set(['staffWhoAmI', 'staffQueue', 'staffLead', 'staffNote', 'staffCall', 'staffAssign',
   'staffMoveStage', 'staffAppointment', 'staffUpdateContact', 'staffSend', 'staffActivity', 'staffCreateTask', 'staffCompleteTask',
-  'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus']);
-const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus']);
+  'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus',
+  'staffEmailReviews', 'staffEmailReviewClose']);
+const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus',
+  'staffEmailReviews', 'staffEmailReviewClose']);
+/** The only outcome an owner can record for a review: nothing on this path can say an unconfirmed email was delivered. */
+const REVIEW_OUTCOMES = new Set(['unconfirmed']);
 const SENDER_TRANSPORTS = new Set(['test', 'postmark_connection']);
 export const isStaffAction = (action: unknown): action is string => typeof action === 'string' && STAFF_ACTIONS.has(action);
 
@@ -230,6 +234,8 @@ export class GroupHqStaffCrm {
             : { mode: 'off', brandEnabled: false, connection: null, senders: senders.filter(s => s.channel === 'email')
               .map(s => ({ id: s.id, label: s.label, address: s.address, transport: s.transport, status: s.status, onConnectionDomain: false })) }) };
         }
+        case 'staffEmailReviews': return { ...base, ...(await this.emailReviews(context)) };
+        case 'staffEmailReviewClose': return { ...base, ...(await this.closeEmailReview(context, input, actor)) };
         case 'senderSetStatus': return await this.run(context, async tx => {
           await tx.query('SELECT app_private.ghq_sender_set_status($1::uuid,$2)', [uuid(input.senderId), text(input.status, 20)]);
           return { ...base, senderId: uuid(input.senderId), status: input.status };
@@ -369,6 +375,13 @@ export class GroupHqStaffCrm {
       const has161 = (await tx.query<{ ok: boolean }>("SELECT to_regprocedure('app_private.ghq_message_deliveries(uuid)') IS NOT NULL AS ok")).rows[0]?.ok;
       const deliveries = new Map(has161 ? (await tx.query<Record<string, unknown>>('SELECT * FROM app_private.ghq_message_deliveries($1::uuid)',
         [contactId])).rows.map(d => [d.message_id as string, d]) : []);
+      // 0163: the owner's closed reviews of this contact's held emails (none, and nothing else changes, without 0163).
+      const has163 = (await tx.query<{ ok: boolean }>("SELECT to_regprocedure('app_private.ghq_message_reviews(uuid)') IS NOT NULL AS ok")).rows[0]?.ok;
+      const reviews = new Map(has163 ? (await tx.query<Record<string, unknown>>('SELECT * FROM app_private.ghq_message_reviews($1::uuid)',
+        [contactId])).rows.map(r => [r.message_id as string, reviewView(r, byId)]) : []);
+      const messageById = new Map(messages.map(m => [m.id as string, m]));
+      const deliveryOf = (message: Record<string, unknown>) => ({ ...deliveryView(message, deliveries.get(message.id as string)),
+        review: reviews.get(message.id as string) ?? null });
       return {
         contact: { id: c.id, name: c.display_name, company: c.company_name, lifecycle: c.lifecycle_status, source: c.source,
           owner: person(byId, c.owner_user_id as string | null), rowVersion: Number(c.row_version), createdAt: iso(c.created_at) },
@@ -381,13 +394,15 @@ export class GroupHqStaffCrm {
         nextTask: tasks.length ? taskView(tasks[0]!) : null,
         timeline: activities.map(a => {
           const meta = record(a.metadata) ? a.metadata : {};
-          const message = messageByActivity.get(a.id as string);
+          // A closed review is about an earlier message: it carries that message's sender and its delivery as it stands now.
+          const message = messageByActivity.get(a.id as string)
+            ?? (a.activity_type === 'crm.message.review_closed' && typeof meta.messageId === 'string' ? messageById.get(meta.messageId) : undefined);
           return { id: a.id, type: a.activity_type, channel: a.channel, at: iso(a.occurred_at), subject: a.subject, body: a.body,
             actor: a.actor_kind === 'user' ? person(byId, a.actor_user_id as string, meta.actorName) : { kind: a.actor_kind,
               name: a.actor_kind === 'webhook' ? 'Customer (inbound)' : a.actor_kind === 'worker' ? 'Automation' : 'System' },
             sender: message ? { id: message.sender_id, label: message.sender_label, address: message.sender_address,
               transport: message.sender_transport } : null,
-            delivery: message ? deliveryView(message, deliveries.get(message.id as string)) : null,
+            delivery: message ? deliveryOf(message) : null,
             owner: a.activity_type === 'crm.contact.assigned' ? { from: person(byId, meta.fromOwnerUserId as string | null),
               to: person(byId, meta.toOwnerUserId as string | null) } : null,
             task: a.task_id ? taskById.get(a.task_id as string) ?? null : null,
@@ -518,6 +533,62 @@ export class GroupHqStaffCrm {
         throw new StaffCrmError(409, 'task_closed');
       throw error;
     }
+  }
+
+  /**
+   * The owner's review list (0163): staff emails held for review because the provider has not confirmed them for 24
+   * hours, and reviews already closed, each with who sent it, when it was handed to the provider, and what the provider
+   * has confirmed since (from 0162's own look-ups and provider records; nothing here asks the provider or sends).
+   */
+  private async emailReviews(context: DatabaseRequestContext) {
+    return this.run(context, async tx => {
+      const open = (await tx.query<Record<string, unknown>>("SELECT * FROM app_private.ghq_email_reviews('open', 100)")).rows;
+      const closed = (await tx.query<Record<string, unknown>>("SELECT * FROM app_private.ghq_email_reviews('closed', 50)")).rows;
+      const rows = [...open, ...closed];
+      const byId = new Map((await this.members(tx)).map(m => [m.user_id, m]));
+      const ids = [...new Set(rows.map(r => r.contact_id as string))];
+      const names = new Map(ids.length ? (await tx.query<{ id: string; display_name: string | null }>(
+        'SELECT id, display_name FROM app.contacts WHERE workspace_id=app_private.current_workspace_id() AND id=ANY($1::uuid[])', [ids])).rows
+        .map(c => [c.id, c.display_name]) : []);
+      const activityIds = rows.map(r => r.activity_id as string);
+      const sentNames = new Map(activityIds.length ? (await tx.query<{ id: string; name: string | null }>(
+        "SELECT id, metadata->>'actorName' AS name FROM app.activities WHERE workspace_id=app_private.current_workspace_id() AND id=ANY($1::uuid[])",
+        [activityIds])).rows.map(a => [a.id, a.name]) : []);
+      const view = (r: Record<string, unknown>) => {
+        const review = record(r.review) ? r.review : null;
+        return { messageId: r.message_id, contact: { id: r.contact_id, name: names.get(r.contact_id as string) ?? null }, to: r.to_address,
+          sender: { label: r.sender_label, address: r.sender_address }, subject: r.subject,
+          sentBy: person(byId, r.queued_by_user_id as string, sentNames.get(r.activity_id as string)),
+          queuedAt: iso(r.queued_at), attemptedAt: iso(r.attempted_at), unconfirmedSince: iso(r.unconfirmed_since),
+          status: r.status, holdReason: r.hold_reason, attempts: Number(r.attempts ?? 0), lookups: Number(r.lookups ?? 0),
+          nextLookupAt: iso(r.next_lookup_at), providerMessageId: r.provider_message_id ?? null,
+          provider: providerEvidence(r), events: (Array.isArray(r.events) ? r.events as Record<string, unknown>[] : [])
+            .map(e => ({ attempt: Number(e.attempt ?? 0), kind: e.kind, code: e.code ?? null, detail: e.detail ?? null, at: e.at ?? null })),
+          review: review ? reviewView({ outcome: review.outcome, reason: review.reason, closed_by_user_id: review.closedByUserId,
+            closed_by_name: review.closedByName, closed_at: review.closedAt, activity_id: review.activityId,
+            message_status: review.messageStatus, lookups: review.lookups }, byId) : null };
+      };
+      return { open: open.map(view), closed: closed.map(view) };
+    });
+  }
+
+  /**
+   * Closes the review of one held email as 'unconfirmed', with the owner's reason (0163). The message is not changed:
+   * it is never sent again, and the provider's own records still settle it if they arrive. Same key: replayed.
+   */
+  private async closeEmailReview(context: DatabaseRequestContext, input: Record<string, unknown>, actor: StaffActor) {
+    const messageId = uuid(input.messageId), key = commandKey(input.commandKey), reason = text(input.reason, 2000);
+    const outcome = typeof input.outcome === 'string' ? input.outcome : '';
+    if (!REVIEW_OUTCOMES.has(outcome)) throw new StaffCrmError(400, 'invalid_request');
+    const payloadHash = sha(['ghq.staff.email_review', actor.userId, messageId, outcome, reason]);
+    return this.run(context, async tx => {
+      const { rows } = await tx.query<Record<string, unknown>>(
+        'SELECT * FROM app_private.ghq_email_review_close($1,$2,$3::uuid,$4,$5,$6,$7)',
+        [key, payloadHash, messageId, outcome, reason, actor.name, context.requestId]);
+      const r = rows[0]!;
+      return { disposition: r.replayed ? 'replayed' : 'applied', messageId, reviewId: r.review_id, activityId: r.activity_id,
+        closedAt: iso(r.closed_at), messageStatus: r.message_status, outcome };
+    });
   }
 
   private async updateContact(context: DatabaseRequestContext, input: Record<string, unknown>, actor: StaffActor) {
@@ -659,6 +730,30 @@ function deliveryView(message: Record<string, unknown>, detail?: Record<string, 
     failureCode: detail.failure_code ?? null, providerMessageId: detail.provider_message_id ?? null, acceptedAt: iso(detail.accepted_at),
     deliveredAt: iso(detail.delivered_at),
     events: events.map(e => ({ attempt: Number(e.attempt ?? 0), kind: e.kind, code: e.code ?? null, detail: e.detail ?? null, at: e.at ?? null })) };
+}
+/** A closed review as the desk shows it: the outcome, the owner's reason, who closed it and when. */
+function reviewView(r: Record<string, unknown>, members: Map<string, Member>) {
+  return { outcome: r.outcome, reason: r.reason, closedBy: person(members, r.closed_by_user_id as string | null, r.closed_by_name),
+    closedAt: iso(r.closed_at), activityId: r.activity_id ?? null,
+    ...(r.message_status !== undefined ? { messageStatusAtClose: r.message_status, lookupsAtClose: Number(r.lookups ?? 0) } : {}) };
+}
+/**
+ * What the provider has confirmed about a held email, from 0162's own records only. 'none' until the provider answers:
+ * an empty look-up is not evidence either way. Delivered only with a recorded delivery.
+ */
+function providerEvidence(r: Record<string, unknown>) {
+  const events = Array.isArray(r.events) ? r.events as Record<string, unknown>[] : [];
+  const last = (...kinds: string[]) => [...events].reverse().find(e => kinds.includes(e.kind as string));
+  const looked = last('looked_up', 'review_needed');
+  const base = { lookups: Number(r.lookups ?? 0), lastLookedAt: looked?.at ?? null, nextLookupAt: iso(r.next_lookup_at) };
+  if (r.status === 'delivered' && r.delivered_at) return { ...base, confirmed: 'delivered', at: iso(r.delivered_at), code: null };
+  if (r.status === 'failed' && last('bounced')) return { ...base, confirmed: 'bounced', at: last('bounced')!.at ?? null, code: r.failure_code ?? null };
+  if ((r.status === 'provider_accepted' || r.status === 'delivered') && r.provider_message_id) {
+    const found = last('reconciled', 'provider_accepted', 'complained');
+    return { ...base, confirmed: found?.kind === 'complained' ? 'complained' : 'accepted', at: found?.at ?? iso(r.accepted_at), code: found?.code ?? null };
+  }
+  if (r.status === 'failed') return { ...base, confirmed: 'failed', at: iso(r.settled_at), code: r.failure_code ?? null };
+  return { ...base, confirmed: 'none', at: null, code: null };
 }
 function memberView(m: Member) {
   return { userId: m.user_id, name: m.display_name, email: m.email, role: m.role, status: m.status, revokedAt: iso(m.revoked_at) };

@@ -24,7 +24,8 @@ import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
 import { GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM,
-  GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
+  GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION, GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM,
+  GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
 
 async function fixtureDirectory(): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), 'r72-runtime-ledger-'));
@@ -805,10 +806,12 @@ test('staff email (161) cutover requires the exact applied named staff (160) and
 });
 
 test('staff email confirm (162): this build needs the exact 0162 on the exact 0161, applied first', async()=>{
-  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  // The exact 162-file release, reconstructed from today's source (163 is a separate release).
+  const all=(await discoverMigrations()).slice(0,162).map(({filename,checksum})=>({filename,checksum}));
+  const releaseDir=await prefixDirectory(162,'confirm162-release');
   assert.equal(all.length,162);
   assert.deepEqual(all[161],{filename:GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION,checksum:GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM});
-  const capable=(rows:typeof all)=>assertRuntimeSchemaCurrent(runtimePool(rows),undefined,{});
+  const capable=(rows:typeof all)=>assertRuntimeSchemaCurrent(runtimePool(rows),releaseDir,{});
   await capable(all);
   // 0162 is applied before this build goes out (its dispatcher records a handover that only 0162 has).
   await assert.rejects(capable(all.slice(0,161)),/schema is behind by 1 migration\(s\); first pending: 0162_group_hq_staff_email_confirm\.sql/);
@@ -817,6 +820,35 @@ test('staff email confirm (162): this build needs the exact 0162 on the exact 01
   await assert.rejects(capable([...all,{filename:'0163_unknown.sql',checksum:'a'.repeat(64)}]),/migration not present/);
   const source=await discoverMigrations();
   assert.equal(createHash('sha256').update(source[161]!.sql,'utf8').digest('hex'),GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM);
+});
+
+test('staff email review (163): this build needs the exact 0163 on the exact 0162, applied first', async()=>{
+  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  assert.equal(all.length,163);
+  assert.deepEqual(all[162],{filename:GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION,checksum:GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM});
+  const capable=(rows:typeof all)=>assertRuntimeSchemaCurrent(runtimePool(rows),undefined,{});
+  await capable(all);
+  // 0163 is applied before this build goes out (its owner screen reads the review table only 0163 has).
+  await assert.rejects(capable(all.slice(0,162)),/schema is behind by 1 migration\(s\); first pending: 0163_group_hq_staff_email_review\.sql/);
+  await assert.rejects(capable([...all.slice(0,162),{...all[162]!,checksum:'0'.repeat(64)}]),/checksum changed/);
+  await assert.rejects(capable([...all.slice(0,161),{...all[161]!,checksum:'0'.repeat(64)},all[162]!]),/checksum changed/);
+  await assert.rejects(capable([...all,{filename:'0164_unknown.sql',checksum:'a'.repeat(64)}]),/migration not present/);
+  const source=await discoverMigrations();
+  assert.equal(createHash('sha256').update(source[162]!.sql,'utf8').digest('hex'),GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM);
+});
+
+test('staff email confirm 162 binary stays ready after the exact staff email review (163) and nothing else', async()=>{
+  const directory=await prefixDirectory(162,'confirm162-historical');
+  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  const rows=all.slice(0,162);
+  const check=(r:typeof rows)=>assertRuntimeSchemaCurrent(runtimePool(r),directory,{});
+  await check(rows);
+  await check([...rows,all[162]!]);
+  await assert.rejects(check([...rows,{...all[162]!,checksum:'0'.repeat(64)}]),/migration not present|checksum/);
+  await assert.rejects(check([...rows,{filename:'0163_group_hq_staff_email_review_v2.sql',checksum:GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM}]),/migration not present/);
+  await assert.rejects(check([...rows,all[162]!,{filename:'0164_unknown.sql',checksum:'a'.repeat(64)}]),/migration not present/);
+  // The bridge needs the exact 0162 underneath it.
+  await assert.rejects(check([...rows.slice(0,161),{...rows[161]!,checksum:'0'.repeat(64)},all[162]!]),/checksum changed|migration not present/);
 });
 
 test('staff email 161 binary stays ready after the exact staff email confirm (162) and nothing else', async()=>{
