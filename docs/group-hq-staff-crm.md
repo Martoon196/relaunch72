@@ -57,14 +57,24 @@ send. It refuses with 409 for any of these:
 **Staff and managers:**
 
 - `staffWhoAmI`
-- `staffQueue`: view `all`, `mine` or `unassigned`
+- `staffQueue`: view `all`, `mine` or `unassigned`. Each lead carries its
+  `nextTask` (soonest open task: title, due date, assignee).
 - `staffLead`: the contact, points with their per-channel block reason,
-  opportunities, stages, open tasks, the named timeline, messages, assignees
-  and senders
+  opportunities, stages, open tasks (with `rowVersion`, `createdBy`) and
+  `nextTask`, the named timeline (task items carry the task with who created
+  and who completed it), messages, assignees and senders
 - `staffNote`, `staffCall`, `staffAssign`, `staffMoveStage`,
   `staffAppointment`, `staffUpdateContact`, `staffSend`
-- `staffActivity`: totals and items per person over a date range of up to
-  400 days. Staff see only their own.
+- `staffCreateTask`: title, due date (with a timezone) and assignee (default:
+  the person creating it), through the CRM's own task command. An assignee
+  who cannot write in the brand is `assignee_unavailable`. The task table has
+  no creator column; the `crm.task.created` activity records who created it.
+- `staffCompleteTask`: contact, task and `expectedRowVersion`, through the
+  CRM's own command. A task that is not this lead's in this brand is
+  `task_not_found`; one already completed by someone else is `task_closed`;
+  an older version of an open task is `stale_record`.
+- `staffActivity`: totals (including `tasksCreated` and `tasksCompleted`)
+  and items per person over a date range of up to 400 days. Staff see only their own.
 - `staffSenders`
 
 **Managers only (owner/admin):**

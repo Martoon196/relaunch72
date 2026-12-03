@@ -393,3 +393,188 @@ test('KPUK staff desk on existing CRM contacts with outbound messaging off: acce
       } finally { await seed.end(); }
     }
   });
+
+test('KPUK staff follow-up tasks with messaging off: create, assign, complete, named timeline, next task, duplicates, brands, revocation',
+  { skip: testDatabaseSkipReason() }, async () => {
+    const url = process.env.TEST_DATABASE_URL!;
+    assertDisposableTestDatabase(url);
+    const seed = new Client({ connectionString: url }); await seed.connect();
+    const suffix = randomUUID().slice(0, 8);
+    const org = randomUUID(), kp = randomUUID(), piuk = randomUUID(), owner = randomUUID();
+    const pipeline = { kp: randomUUID(), piuk: randomUUID() }, stage = { kp: randomUUID(), piuk: randomUUID() };
+    const founder = `founder-${suffix}@example.test`, alice = `alice-${suffix}@example.test`, bob = `bob-${suffix}@example.test`,
+      carol = `carol-${suffix}@example.test`;
+    const rolePool = (role: 'r72_web' | 'r72_crm_command') => ({ async connect() {
+      const c = new Client({ connectionString: url }); await c.connect(); await c.query(`SET ROLE ${role}`);
+      return { query: c.query.bind(c), release() { void c.end(); } };
+    } }) as unknown as Pick<Pool, 'connect'>;
+    const created: string[] = [];
+    try {
+      await seed.query('SET ROLE r72_owner');
+      await seed.query("INSERT INTO app.organizations(id,name,slug,kind) VALUES($1,'KPUK task proof',$2,'direct_customer')", [org, `kptask-${suffix}`]);
+      await seed.query("INSERT INTO app.users(id,email,display_name,status) VALUES($1,$2,'Founder','active')", [owner, founder]);
+      await seed.query("INSERT INTO app.workspaces(id,organization_id,name,slug) VALUES($1,$3,'KPUK task proof','kp-task-proof'),($2,$3,'PIUK task proof','piuk-task-proof')", [kp, piuk, org]);
+      await seed.query("INSERT INTO app.organization_memberships(organization_id,user_id,role,status) VALUES($1,$2,'owner','active')", [org, owner]);
+      await seed.query("INSERT INTO app.workspace_memberships(workspace_id,organization_id,user_id,role,status) VALUES($1,$3,$4,'owner','active'),($2,$3,$4,'owner','active')", [kp, piuk, org, owner]);
+      await seed.query("INSERT INTO app.pipelines(id,workspace_id,name,slug,is_default) VALUES($1,$2,'Lettings','lettings',true),($3,$4,'Sales','sales',true)", [pipeline.kp, kp, pipeline.piuk, piuk]);
+      await seed.query(`INSERT INTO app.pipeline_stages(id,workspace_id,pipeline_id,name,slug,position,stage_type,is_terminal) VALUES
+        ($1,$2,$3,'Enquiry','enquiry',1,'open',false),($4,$5,$6,'New','new',1,'open',false)`, [stage.kp, kp, pipeline.kp, stage.piuk, piuk, pipeline.piuk]);
+
+      // KPUK's existing CRM: a landlord with an open deal and the founder's existing follow-up (due in two days, written
+      // before the desk, so it has no creating activity), a tenant, and in PIUK a lead with its own task.
+      const landlord = randomUUID(), tenant = randomUUID(), piukLead = randomUUID(), deal = randomUUID(), founderTask = randomUUID(), piukTask = randomUUID();
+      await seed.query(`INSERT INTO app.contacts(id,workspace_id,display_name,owner_user_id,source) VALUES
+        ($1,$3,'Synthetic Landlord',$4,'website'),($2,$3,'Synthetic Tenant',NULL,'rightmove')`, [landlord, tenant, kp, owner]);
+      await seed.query(`INSERT INTO app.opportunities(id,workspace_id,contact_id,pipeline_id,stage_id,name,status,owner_user_id)
+        VALUES($1,$2,$3,$4,$5,'2-bed let, Leeds','open',$6)`, [deal, kp, landlord, pipeline.kp, stage.kp, owner]);
+      await seed.query(`INSERT INTO app.tasks(id,workspace_id,contact_id,opportunity_id,title,assignee_user_id,status,due_at)
+        VALUES($1,$2,$3,$4,'Send the landlord pack',$5,'open',now()+interval '2 days')`, [founderTask, kp, landlord, deal, owner]);
+      await seed.query("INSERT INTO app.contacts(id,workspace_id,display_name) VALUES($1,$2,'PIUK synthetic lead')", [piukLead, piuk]);
+      await seed.query(`INSERT INTO app.tasks(id,workspace_id,contact_id,title,assignee_user_id,status,due_at)
+        VALUES($1,$2,$3,'PIUK follow-up',$4,'open',now()+interval '1 day')`, [piukTask, piuk, piukLead, owner]);
+
+      const scope = (workspaceId: string, label: string, pipelineId: string, stageId: string) => ({ label, workspaceId, organizationId: org,
+        ownerUserId: owner, pipelineId, stageId, actorEmails: [founder] });
+      const config: InboxCrmConfig = { secret: 'test-only-secret-' + 'x'.repeat(32), scopes: {
+        kp: scope(kp, 'Key Properties UK', pipeline.kp, stage.kp), piuk: scope(piuk, 'Prop Invest UK', pipeline.piuk, stage.piuk) } };
+      // Outbound messaging off: no staff transport at all.
+      const service = new GroupHqInboxCrmService(rolePool('r72_web'), createInboxCrmRunner(rolePool('r72_crm_command')), config,
+        { staffRunner: createStaffCrmRunner(rolePool('r72_crm_command')) });
+      const call = (actorEmail: string, brand: string, action: string, extra: Record<string, unknown> = {}) =>
+        service.execute({ requestId: randomUUID(), actorEmail, brand, action, ...extra }) as Promise<Record<string, any>>;
+      const refused = (promise: Promise<unknown>, status: number, code?: string) => assert.rejects(promise,
+        e => e instanceof InboxCrmError && e.status === status && (code === undefined || e.code === code));
+      const key = () => `k-${randomUUID()}`;
+      const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+
+      // Alice and Bob on KPUK; Carol on PIUK only.
+      const aliceId = (await call(founder, 'kp', 'staffGrant', { email: alice, displayName: 'Alice Staff' })).userId as string;
+      const bobId = (await call(founder, 'kp', 'staffGrant', { email: bob, displayName: 'Bob Staff' })).userId as string;
+      const carolId = (await call(founder, 'piuk', 'staffGrant', { email: carol, displayName: 'Carol Staff' })).userId as string;
+      created.push(aliceId, bobId, carolId);
+
+      // Before any desk task, the landlord's next task is the founder's existing one, with no recorded creator.
+      let queue = await call(alice, 'kp', 'staffQueue');
+      const queued = (id: string) => queue.leads.find((l: any) => l.id === id);
+      assert.deepEqual([queued(landlord).nextTask.id, queued(landlord).nextTask.title, queued(landlord).nextTask.assignee.name],
+        [founderTask, 'Send the landlord pack', 'Founder']);
+      assert.equal(queued(tenant).nextTask, null);
+      let view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
+      assert.deepEqual([view.nextTask.id, view.nextTask.createdBy, view.nextTask.status], [founderTask, null, 'open']);
+
+      // Validation: a title, a due date with a timezone, and a real assignee are required before anything is written.
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: landlord, title: '', dueAt: inHours(2), commandKey: key() }), 400);
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: landlord, title: 'x', dueAt: '2027-01-01T09:00', commandKey: key() }), 400);
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: landlord, title: 'x', commandKey: key() }), 400);
+
+      // Cross-brand: Alice has no PIUK grant; PIUK's lead, task and staff are not reachable or assignable from KPUK.
+      await refused(call(alice, 'piuk', 'staffCreateTask', { contactId: piukLead, title: 'x', dueAt: inHours(2), commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(carol, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: founderTask, expectedRowVersion: 1, commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: piukLead, title: 'x', dueAt: inHours(2), commandKey: key() }), 404, 'contact_not_found');
+      await refused(call(alice, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: piukTask, expectedRowVersion: 1, commandKey: key() }), 404, 'task_not_found');
+      await refused(call(alice, 'kp', 'staffCompleteTask', { contactId: tenant, taskId: founderTask, expectedRowVersion: 1, commandKey: key() }), 404, 'task_not_found');
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: landlord, title: 'x', dueAt: inHours(2), assigneeUserId: carolId, commandKey: key() }),
+        409, 'assignee_unavailable');
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: landlord, title: 'x', dueAt: inHours(2), assigneeUserId: randomUUID(), commandKey: key() }),
+        409, 'assignee_unavailable');
+
+      // Alice sets a follow-up on the landlord for Bob, due before the founder's. The same form twice is one task; the same
+      // key with a different title is refused rather than silently ignored.
+      const createKey = key(), due = inHours(3);
+      const form = { contactId: landlord, title: 'Call back about the managed service', dueAt: due, assigneeUserId: bobId, opportunityId: deal,
+        description: 'Landlord asked for a call after 5pm', commandKey: createKey };
+      const t1 = await call(alice, 'kp', 'staffCreateTask', form);
+      const t2 = await call(alice, 'kp', 'staffCreateTask', form);
+      assert.deepEqual([t1.disposition, t2.disposition, t2.taskId], ['applied', 'replayed', t1.taskId]);
+      await refused(call(alice, 'kp', 'staffCreateTask', { ...form, title: 'Something else' }), 409, 'request_conflict');
+      const followUp = t1.taskId as string;
+      // Alice also gives herself a task on the tenant (default assignee: the person creating it).
+      const tenantTask = (await call(alice, 'kp', 'staffCreateTask', { contactId: tenant, title: 'Ask for references', dueAt: inHours(30), commandKey: key() })).taskId as string;
+      assert.equal(t1.assigneeUserId, bobId);
+
+      // The desk's next task is now Alice's follow-up for Bob, in the queue and on the lead.
+      queue = await call(bob, 'kp', 'staffQueue');
+      assert.deepEqual([queued(landlord).nextTask.id, queued(landlord).nextTask.title, queued(landlord).nextTask.assignee.name, queued(landlord).nextTaskAt],
+        [followUp, 'Call back about the managed service', 'Bob Staff', due]);
+      assert.deepEqual([queued(tenant).nextTask.id, queued(tenant).nextTask.assignee.name], [tenantTask, 'Alice Staff']);
+      view = await call(bob, 'kp', 'staffLead', { contactId: landlord });
+      assert.deepEqual(view.tasks.map((t: any) => [t.id, t.assignee.name, t.createdBy?.name ?? null]),
+        [[followUp, 'Bob Staff', 'Alice Staff'], [founderTask, 'Founder', null]]);
+      assert.deepEqual([view.nextTask.id, view.nextTask.rowVersion, view.nextTask.dueAt], [followUp, 1, due]);
+      const createdItem = view.timeline.find((t: any) => t.type === 'crm.task.created');
+      assert.deepEqual([createdItem.actor.name, createdItem.task.id, createdItem.task.title, createdItem.task.assignee.name, createdItem.details.title, createdItem.body],
+        [ 'Alice Staff', followUp, 'Call back about the managed service', 'Bob Staff', 'Call back about the managed service', 'Landlord asked for a call after 5pm']);
+
+      // A stale version is refused while the task is still open.
+      await refused(call(alice, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: followUp, expectedRowVersion: 2, commandKey: key() }), 409, 'stale_record');
+      // Bob completes it. His double-click replays; Alice's later click on her old copy of the page is 'task_closed'.
+      const doneKey = key();
+      const d1 = await call(bob, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: followUp, expectedRowVersion: 1, commandKey: doneKey });
+      const d2 = await call(bob, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: followUp, expectedRowVersion: 1, commandKey: doneKey });
+      assert.deepEqual([d1.disposition, d1.rowVersion, d2.disposition, d2.rowVersion], ['applied', 2, 'replayed', 2]);
+      await refused(call(alice, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: followUp, expectedRowVersion: 1, commandKey: key() }), 409, 'task_closed');
+      await refused(call(alice, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: followUp, expectedRowVersion: 2, commandKey: key() }), 409, 'task_closed');
+
+      // After completion the desk shows the founder's task as next; the timeline names who created and who completed it.
+      queue = await call(alice, 'kp', 'staffQueue');
+      assert.deepEqual([queued(landlord).nextTask.id, queued(landlord).nextTask.title], [founderTask, 'Send the landlord pack']);
+      view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
+      assert.deepEqual(view.tasks.map((t: any) => t.id), [founderTask]);
+      assert.equal(view.nextTask.id, founderTask);
+      const doneItem = view.timeline.find((t: any) => t.type === 'crm.task.completed');
+      assert.deepEqual([doneItem.actor.name, doneItem.task.id, doneItem.task.status, doneItem.task.createdBy.name, doneItem.task.completedBy.name],
+        ['Bob Staff', followUp, 'completed', 'Alice Staff', 'Bob Staff']);
+      assert.equal(view.timeline.find((t: any) => t.type === 'crm.task.created').task.completedBy.name, 'Bob Staff');
+      // Alice completes the founder's older task too; the landlord then has no next task.
+      await call(alice, 'kp', 'staffCompleteTask', { contactId: landlord, taskId: founderTask, expectedRowVersion: view.nextTask.rowVersion, commandKey: key() });
+      queue = await call(alice, 'kp', 'staffQueue');
+      assert.deepEqual([queued(landlord).nextTask, queued(landlord).nextTaskAt], [null, null]);
+      view = await call(alice, 'kp', 'staffLead', { contactId: landlord });
+      assert.deepEqual([view.tasks, view.nextTask], [[], null]);
+      assert.deepEqual(view.timeline.filter((t: any) => t.type === 'crm.task.completed').map((t: any) => [t.actor.name, t.task.title, t.task.createdBy?.name ?? null]),
+        [['Alice Staff', 'Send the landlord pack', null], ['Bob Staff', 'Call back about the managed service', 'Alice Staff']]);
+      const rows = await seed.query(`SELECT id, status, completed_by_user_id FROM app.tasks WHERE workspace_id=$1 AND contact_id=$2 ORDER BY created_at`, [kp, landlord]);
+      assert.deepEqual(rows.rows.map(r => [r.id, r.status, r.completed_by_user_id]).sort(), [[founderTask, 'completed', aliceId], [followUp, 'completed', bobId]].sort());
+
+      // Revocation: Alice loses KPUK. She can no longer create or complete; nobody can give her a new task; Bob finishes hers.
+      assert.equal((await call(founder, 'kp', 'staffRevoke', { email: alice })).status, 'revoked');
+      await refused(call(alice, 'kp', 'staffCreateTask', { contactId: tenant, title: 'after revocation', dueAt: inHours(2), commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(alice, 'kp', 'staffCompleteTask', { contactId: tenant, taskId: tenantTask, expectedRowVersion: 1, commandKey: key() }), 403, 'forbidden_scope');
+      await refused(call(bob, 'kp', 'staffCreateTask', { contactId: tenant, title: 'x', dueAt: inHours(2), assigneeUserId: aliceId, commandKey: key() }), 409, 'assignee_unavailable');
+      let tenantView = await call(bob, 'kp', 'staffLead', { contactId: tenant });
+      assert.deepEqual([tenantView.nextTask.id, tenantView.nextTask.assignee.name, tenantView.nextTask.assignee.status, tenantView.nextTask.createdBy.status],
+        [tenantTask, 'Alice Staff', 'revoked', 'revoked']);
+      await call(bob, 'kp', 'staffCompleteTask', { contactId: tenant, taskId: tenantTask, expectedRowVersion: tenantView.nextTask.rowVersion, commandKey: key() });
+      tenantView = await call(founder, 'kp', 'staffLead', { contactId: tenant });
+      assert.equal(tenantView.nextTask, null);
+      const tenantDone = tenantView.timeline.find((t: any) => t.type === 'crm.task.completed');
+      assert.deepEqual([tenantDone.actor.name, tenantDone.task.createdBy.name, tenantDone.task.createdBy.status], ['Bob Staff', 'Alice Staff', 'revoked']);
+      // Her task history stays visible and named on the landlord too.
+      view = await call(founder, 'kp', 'staffLead', { contactId: landlord });
+      assert.ok(view.timeline.filter((t: any) => t.actor.userId === aliceId).length === 2);
+
+      // Totals, events, and still nothing queued or sent.
+      const report = await call(founder, 'kp', 'staffActivity', { from: inHours(-24), to: inHours(24) });
+      const total = (id: string) => report.totals.find((t: any) => t.actor.userId === id);
+      assert.deepEqual([total(aliceId).tasksCreated, total(aliceId).tasksCompleted, total(bobId).tasksCreated, total(bobId).tasksCompleted], [2, 1, 0, 2]);
+      const events = await seed.query(`SELECT event_type, count(*)::int AS n FROM app.outbox_events WHERE workspace_id=$1 AND event_type LIKE 'crm.task.%' GROUP BY 1 ORDER BY 1`, [kp]);
+      assert.deepEqual(events.rows.map(r => [r.event_type, r.n]), [['crm.task.completed', 3], ['crm.task.created', 2]]);
+      const piukRows = await seed.query(`SELECT status FROM app.tasks WHERE id=$1`, [piukTask]);
+      assert.equal(piukRows.rows[0].status, 'open');
+      const messages = await seed.query('SELECT count(*)::int AS n FROM app_private.ghq_crm_messages WHERE workspace_id=ANY($1::uuid[])', [[kp, piuk]]);
+      assert.equal(messages.rows[0].n, 0);
+    } finally {
+      try {
+        await seed.query('SET ROLE r72_owner');
+        await seed.query('DELETE FROM app_private.ghq_crm_messages WHERE workspace_id=ANY($1::uuid[])', [[piuk, kp]]);
+        await seed.query('DELETE FROM app_private.ghq_crm_senders WHERE workspace_id=ANY($1::uuid[])', [[piuk, kp]]);
+        for (const table of ['communication_suppression_events', 'activities', 'opportunity_stage_history', 'tasks', 'opportunities', 'contact_points',
+          'contacts', 'command_receipts', 'outbox_events', 'pipeline_stages', 'pipelines', 'workspace_memberships'])
+          await seed.query(`DELETE FROM app.${table} WHERE workspace_id=ANY($1::uuid[])`, [[piuk, kp]]);
+        await seed.query('DELETE FROM app.organization_memberships WHERE organization_id=$1', [org]);
+        await seed.query('DELETE FROM app.workspaces WHERE organization_id=$1', [org]);
+        await seed.query('DELETE FROM app.organizations WHERE id=$1', [org]);
+        await seed.query('DELETE FROM app.users WHERE id=ANY($1::uuid[])', [[owner, ...created]]);
+      } finally { await seed.end(); }
+    }
+  });
