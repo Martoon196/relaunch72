@@ -35,6 +35,7 @@ import { assertExpectedDatabaseInstallation } from '../db/installation-identity.
 import { requestDatabaseContext } from '../db/rls.js';
 import { createGroupHqCrmReadMount, loadGroupHqCrmConfig } from '../integrations/group-hq-crm/read.js';
 import { createGroupHqInboxCrmMount, createInboxCrmRunner, loadInboxCrmConfig, type InboxCrmConfig } from '../integrations/group-hq-crm/inbox.js';
+import { RecordingTestTransport } from '../integrations/group-hq-crm/staff.js';
 import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/leadrelay/crm-feed.js';
 import { createKpukBriefIntake, loadKpukBriefIntakeConfig, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
 import { createPgCrmTransactionRunner } from '../crm-pg/repository.js';
@@ -1549,7 +1550,9 @@ export async function buildPgPortalPlatform(
       log: line => (line.includes('"level":"warn"') || line.startsWith('LeadRelay CRM feed is off') ? console.warn : console.info)(line) });
     try {
       if (inboxConfigFailed) throw new Error('Inbox command configuration is invalid');
-      if (inboxConfig) groupHqInboxCrm = createGroupHqInboxCrmMount(webPool, commandPool, inboxConfig, { leadrelayFeed, emailProtection });
+      // Named staff (0160): only the in-process test transport exists. Without it a staff message stays visibly queued.
+      const staffTransport = env.GHQ_STAFF_TEST_TRANSPORT === 'enabled' ? new RecordingTestTransport() : undefined;
+      if (inboxConfig) groupHqInboxCrm = createGroupHqInboxCrmMount(webPool, commandPool, inboxConfig, { leadrelayFeed, emailProtection, staffTransport });
     } catch {
       console.warn('Group HQ inbox command bridge is unavailable; customer workspaces remain mounted.');
     }
