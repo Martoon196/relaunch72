@@ -43,10 +43,11 @@ test('database refusals from the 0160 functions become plain bridge answers, and
 
 test('the test transport records instead of sending, can be told to fail once, and keeps a bounded record', async () => {
   const transport = new RecordingTestTransport();
-  const message = { messageId: 'm', brand: 'piuk', channel: 'email', from: 'hello@brand.example', fromLabel: 'Brand', to: 'person@example.test', subject: null, body: 'x' };
+  const message = { messageId: 'm', brand: 'piuk', channel: 'email', from: 'hello@brand.example', fromLabel: 'Brand', to: 'person@example.test', subject: null, body: 'x',
+    workspaceId: 'w', transport: 'test', actorUserId: 'u', requestId: 'r' };
   assert.deepEqual(await transport.deliver(message), { ok: true, ref: 'test:m' });
   transport.failNext = true;
-  assert.equal((await transport.deliver(message)).ok, false);
+  assert.deepEqual(await transport.deliver(message), { ok: false, error: 'Test transport refused this message.' });
   for (let i = 0; i < 250; i++) await transport.deliver({ ...message, messageId: `m${i}` });
   assert.equal(transport.delivered.length, 200);
   assert.equal(transport.delivered.at(-1)!.messageId, 'm249');

@@ -11,6 +11,7 @@ import { EMAIL_ALLOWLIST_CHECKSUM, EMAIL_ALLOWLIST_MIGRATION } from '../../src/d
 import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-schema.js';
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
+import { GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
 import assert from 'node:assert/strict';
 import { CREATIVE_STUDIO_CHECKSUM } from '../../src/db/creative-studio-schema.js';
 import { createHash } from 'node:crypto';
@@ -178,6 +179,7 @@ const migration157Url = new URL('../../src/db/migrations/0157_email_connect_allo
 const migration158Url = new URL('../../src/db/migrations/0158_affiliate_studio.sql', import.meta.url);
 const migration159Url = new URL('../../src/db/migrations/0159_mhp_book_crm.sql', import.meta.url);
 const migration160Url = new URL('../../src/db/migrations/0160_group_hq_staff_crm.sql', import.meta.url);
+const migration161Url = new URL('../../src/db/migrations/0161_group_hq_staff_email.sql', import.meta.url);
 
 /** Frozen on the completed run; the 131-compatible bridge admits exactly this applied row. */
 const SEO_BLOG_SOCIAL_PROMOTION_CHECKSUM = '6a413abf1e1f04c7ce7cfa181c2ee6c7ced7b0155fcc2c4106ff860c98fa03cb';
@@ -777,6 +779,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     { filename: AFFILIATE_MIGRATION, version: 158 },
     { filename: MHP_BOOK_CRM_MIGRATION, version: 159 },
     { filename: GROUP_HQ_STAFF_MIGRATION, version: 160 },
+    { filename: GROUP_HQ_STAFF_EMAIL_MIGRATION, version: 161 },
   ]);
   const sources = [
     (await readFile(migration7Url, 'utf8')).replace(/\r\n?/g, '\n'),
@@ -933,6 +936,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     (await readFile(migration158Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration159Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n'),
+    (await readFile(migration161Url, 'utf8')).replace(/\r\n?/g, '\n'),
   ];
   // A source list shorter than the discovered tail would hash `undefined` and
   // pass nothing; make the pairing itself an assertion.
@@ -961,6 +965,7 @@ test('bundled migration discovery orders and checksums through source refresh re
   assert.equal(tail.find(m=>m.version===158)?.checksum, AFFILIATE_CHECKSUM);
   assert.equal(tail.find(m=>m.version===159)?.checksum, MHP_BOOK_CRM_CHECKSUM);
   assert.equal(tail.find(m=>m.version===160)?.checksum, GROUP_HQ_STAFF_CHECKSUM);
+  assert.equal(tail.find(m=>m.version===161)?.checksum, GROUP_HQ_STAFF_EMAIL_CHECKSUM);
   for (const [index, migration] of tail.entries()) {
     assert.equal(migration!.checksum, createHash('sha256').update(sources[index]!, 'utf8').digest('hex'));
   }
@@ -2118,4 +2123,41 @@ test('0160 named staff: additive, definer-only, test transport only, and opt-out
   const queue = sql.slice(sql.indexOf('CREATE FUNCTION app_private.ghq_message_queue'), sql.indexOf('CREATE FUNCTION app_private.ghq_message_settle_test'));
   assert.ok(queue.indexOf("ghq:sender_mismatch") < queue.indexOf('ghq_point_blocked(p_point_id, v_sender.channel)'));
   assert.ok(queue.indexOf('ghq_point_blocked(p_point_id, v_sender.channel)') < queue.indexOf('INSERT INTO app.activities'));
+});
+
+test('0161 staff email: widens only 0160 checks, definer-only, re-checks before every hand-over, and only the lease holder settles', async () => {
+  const raw = (await readFile(migration161Url, 'utf8')).replace(/\r\n?/g, '\n');
+  const sql = normalise(raw);
+  assert.equal(createHash('sha256').update(raw, 'utf8').digest('hex'), GROUP_HQ_STAFF_EMAIL_CHECKSUM);
+  assert.doesNotMatch(sql, /\b(DROP TABLE|DROP FUNCTION|DROP POLICY|TRUNCATE|DELETE FROM|ALTER TABLE app\.|CREATE OR REPLACE)/i,
+    'no table, function or policy is dropped or replaced; no row is deleted; no app table is altered');
+  // The only constraints dropped are 0160's status and settled CHECKs and its test-only transport CHECK, each re-added wider.
+  assert.deepEqual([...sql.matchAll(/DROP CONSTRAINT (\w+)/g)].map(m => m[1]).sort(),
+    ['ghq_crm_messages_check4', 'ghq_crm_messages_status_check', 'ghq_crm_senders_transport_check']);
+  assert.match(sql, /CHECK \(transport IN \('test','postmark_connection'\)\)/);
+  assert.match(sql, /CHECK \(transport='test' OR \(channel='email' AND transport_since IS NOT NULL\)\)/);
+  const definers = (sql.match(/SECURITY DEFINER/g) ?? []).length;
+  assert.equal(definers, 6);
+  assert.equal((sql.match(/SECURITY DEFINER SET search_path=pg_catalog/g) ?? []).length, definers);
+  assert.match(sql, /SET LOCAL ROLE r72_ghq_staff_definer; CREATE FUNCTION app_private\.ghq_sender_bind/, 'functions owned by the 0160 definer role');
+  // Binding a sender is a manager action.
+  const bind = sql.slice(sql.indexOf('CREATE FUNCTION app_private.ghq_sender_bind'), sql.indexOf('CREATE FUNCTION app_private.ghq_email_dispatch_claim'));
+  assert.match(bind, /can_manage_workspace\(v_caller, v_ws\)/);
+  // Every re-check runs inside the claim, before the lease is taken.
+  const claim = sql.slice(sql.indexOf('CREATE FUNCTION app_private.ghq_email_dispatch_claim'), sql.indexOf('CREATE FUNCTION app_private.ghq_email_dispatch_settle'));
+  for (const check of ["'workspace_inactive'", "'sender_unavailable'", "'sender_changed'", "can_write_workspace(v_m.queued_by_user_id, v_ws)",
+    "'gave_up'", "'expired'", "ghq_point_blocked(v_m.contact_point_id, 'email')"]) {
+    assert.ok(claim.includes(check), check);
+    assert.ok(claim.indexOf(check) < claim.indexOf("SET status='dispatching'"), `${check} before the lease`);
+  }
+  assert.match(claim, /FOR UPDATE/);
+  // A lease that ran out is reconciled, never sent blind.
+  assert.match(claim, /v_reconcile := v_m.status='dispatching'/);
+  // Only the lease holder settles.
+  const settle = sql.slice(sql.indexOf('CREATE FUNCTION app_private.ghq_email_dispatch_settle'), sql.indexOf('CREATE FUNCTION app_private.ghq_email_delivery_record'));
+  assert.match(settle, /v_m.lease_token IS DISTINCT FROM p_lease THEN RETURN 'stale'/);
+  // Writes are for the CRM command identity only; the timeline read is for the web identity too.
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION app_private\.ghq_message_deliveries\(uuid\) TO r72_web, r72_crm_command;/);
+  assert.doesNotMatch(sql, /ghq_email_dispatch_claim\(uuid,integer\)[^;]*TO r72_web/);
+  assert.doesNotMatch(sql, /GRANT [^;]*(DELETE|TRUNCATE)[^;]* TO r72_ghq_staff_definer/);
 });

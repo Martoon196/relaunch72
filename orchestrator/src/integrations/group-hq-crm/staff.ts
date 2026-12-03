@@ -100,15 +100,27 @@ export function createStaffCrmRunner(pool: Pick<Pool, 'connect'>): CrmTransactio
   } };
 }
 
-/** A transport for staff messages. Only a test transport exists in this release; live rails are wired per brand later. */
+/** One just-queued staff message, as handed to a transport. */
+export interface StaffOutbound {
+  messageId: string; brand: string; channel: string; from: string; fromLabel: string; to: string; subject: string | null; body: string;
+  /** The brand workspace, the sender's transport kind, and who queued it (the transport acts as that person). */
+  workspaceId: string; transport: string; actorUserId: string; requestId: string;
+}
+/**
+ * ok / not ok: the test transport's answer, settled by ghq_message_settle_test. settled: a live transport (0161) that
+ * claims, sends and settles the message itself and reports the state it left it in.
+ */
+export type StaffDeliveryOutcome = { ok: true; ref: string } | { ok: false; error: string }
+  | { settled: true; status: string; code: string | null };
+/** A transport for staff messages: the test transport (0160), or a brand's own email connection (0161, staff-email.ts). */
 export interface StaffMessageTransport {
-  deliver(message: { messageId: string; brand: string; channel: string; from: string; fromLabel: string; to: string;
-    subject: string | null; body: string }): Promise<{ ok: true; ref: string } | { ok: false; error: string }>;
+  /** The sender transport kinds this serves; absent means ['test']. */
+  readonly transports?: readonly string[];
+  deliver(message: StaffOutbound): Promise<StaffDeliveryOutcome>;
 }
 /** Records what would have been sent, in memory. Reaches nobody. */
 export class RecordingTestTransport implements StaffMessageTransport {
-  readonly delivered: { messageId: string; brand: string; channel: string; from: string; fromLabel: string; to: string;
-    subject: string | null; body: string }[] = [];
+  readonly delivered: StaffOutbound[] = [];
   failNext = false;
   async deliver(message: Parameters<StaffMessageTransport['deliver']>[0]) {
     if (this.failNext) { this.failNext = false; return { ok: false as const, error: 'Test transport refused this message.' }; }
@@ -120,8 +132,9 @@ export class RecordingTestTransport implements StaffMessageTransport {
 
 export const STAFF_ACTIONS = new Set(['staffWhoAmI', 'staffQueue', 'staffLead', 'staffNote', 'staffCall', 'staffAssign',
   'staffMoveStage', 'staffAppointment', 'staffUpdateContact', 'staffSend', 'staffActivity',
-  'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus']);
-const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus']);
+  'staffTeam', 'staffGrant', 'staffRevoke', 'staffSenders', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus']);
+const MANAGER_ACTIONS = new Set(['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'senderBind', 'staffEmailStatus']);
+const SENDER_TRANSPORTS = new Set(['test', 'postmark_connection']);
 export const isStaffAction = (action: unknown): action is string => typeof action === 'string' && STAFF_ACTIONS.has(action);
 
 const CALL_OUTCOMES = new Set(['connected', 'no_answer', 'voicemail', 'callback_requested', 'wrong_number', 'not_interested']);
@@ -147,14 +160,21 @@ function refusal(error: unknown): never {
   if (error instanceof CrmCommandError) throw new StaffCrmError(400, 'invalid_request');
   const pg = (error as { code?: string }).code;
   if (pg === '42501') throw new StaffCrmError(403, 'forbidden_scope');
+  // A 0161 function while 0161 is pending: staff email is not available yet; everything from 0160 still works.
+  if (pg === '42883') throw new StaffCrmError(503, 'staff_email_unavailable');
   if (pg === '23505') throw new StaffCrmError(409, 'already_in_use');
   throw error;
 }
 
 export class GroupHqStaffCrm {
   private readonly commands: CrmCommandService;
-  constructor(private readonly runner: CrmTransactionRunner, private readonly transport?: StaffMessageTransport) {
+  private readonly transports: readonly StaffMessageTransport[];
+  constructor(private readonly runner: CrmTransactionRunner, transport?: StaffMessageTransport | readonly StaffMessageTransport[]) {
     this.commands = new CrmCommandService({ transactionRunner: runner });
+    this.transports = transport ? Array.isArray(transport) ? [...transport] : [transport as StaffMessageTransport] : [];
+  }
+  private transportFor(kind: string): StaffMessageTransport | undefined {
+    return this.transports.find(t => (t.transports ?? ['test']).includes(kind));
   }
 
   async execute(action: string, input: Record<string, unknown>, scope: StaffScope, actor: StaffActor, requestId: string): Promise<unknown> {
@@ -164,7 +184,7 @@ export class GroupHqStaffCrm {
     const base = { brand: scope.brand, workspaceId: scope.workspaceId };
     try {
       switch (action) {
-        case 'staffWhoAmI': return this.run(context, async () => ({ ...base, actor: this.actorView(actor) }));
+        case 'staffWhoAmI': return await this.run(context, async () => ({ ...base, actor: this.actorView(actor) }));
         case 'staffQueue': return { ...base, ...(await this.queue(context, input, actor)) };
         case 'staffLead': return { ...base, actor: this.actorView(actor), ...(await this.lead(context, uuid(input.contactId), actor)) };
         case 'staffNote': return { ...base, ...(await this.note(context, input, actor)) };
@@ -180,18 +200,33 @@ export class GroupHqStaffCrm {
         case 'staffGrant': case 'staffRevoke': {
           const email = text(input.email, 320).toLowerCase();
           const name = action === 'staffGrant' ? optionalText(input.displayName, 200) : null;
-          return this.run(context, async tx => {
+          return await this.run(context, async tx => {
             const { rows } = await tx.query<{ user_id: string; status: string; changed: boolean }>(
               'SELECT * FROM app_private.ghq_staff_set_access($1,$2,$3)', [email, name, action === 'staffGrant']);
             return { ...base, userId: rows[0]!.user_id, status: rows[0]!.status, changed: rows[0]!.changed };
           });
         }
-        case 'senderSave': return this.run(context, async tx => {
+        case 'senderSave': return await this.run(context, async tx => {
           const { rows } = await tx.query<{ id: string }>('SELECT app_private.ghq_sender_save($1,$2,$3) AS id',
             [text(input.channel, 20), text(input.label, 120), text(input.address, 320)]);
           return { ...base, senderId: rows[0]!.id };
         });
-        case 'senderSetStatus': return this.run(context, async tx => {
+        case 'senderBind': {
+          const senderId = uuid(input.senderId), transport = text(input.transport, 40);
+          if (!SENDER_TRANSPORTS.has(transport)) throw new StaffCrmError(400, 'invalid_request');
+          return await this.run(context, async tx => {
+            const { rows } = await tx.query<{ transport: string }>('SELECT app_private.ghq_sender_bind($1::uuid,$2) AS transport', [senderId, transport]);
+            return { ...base, senderId, transport: rows[0]!.transport };
+          });
+        }
+        case 'staffEmailStatus': {
+          const senders = await this.run(context, tx => this.senders(tx, true));
+          const email = this.transportFor('postmark_connection') as (StaffMessageTransport & { readiness?: (ws: string, s: typeof senders) => Promise<unknown> }) | undefined;
+          return { ...base, ...(email?.readiness ? await email.readiness(scope.workspaceId, senders) as Record<string, unknown>
+            : { mode: 'off', brandEnabled: false, connection: null, senders: senders.filter(s => s.channel === 'email')
+              .map(s => ({ id: s.id, label: s.label, address: s.address, transport: s.transport, status: s.status, onConnectionDomain: false })) }) };
+        }
+        case 'senderSetStatus': return await this.run(context, async tx => {
           await tx.query('SELECT app_private.ghq_sender_set_status($1::uuid,$2)', [uuid(input.senderId), text(input.status, 20)]);
           return { ...base, senderId: uuid(input.senderId), status: input.status };
         });
@@ -311,6 +346,10 @@ export class GroupHqStaffCrm {
           ORDER BY occurred_at DESC,id DESC LIMIT 100`, [contactId])).rows;
       const messages = (await tx.query<Record<string, unknown>>('SELECT * FROM app_private.ghq_messages($1::uuid)', [contactId])).rows;
       const messageByActivity = new Map(messages.map(m => [m.activity_id as string, m]));
+      // 0161 delivery detail and history, when 0161 is applied (the 0160 view is unchanged without it).
+      const has161 = (await tx.query<{ ok: boolean }>("SELECT to_regprocedure('app_private.ghq_message_deliveries(uuid)') IS NOT NULL AS ok")).rows[0]?.ok;
+      const deliveries = new Map(has161 ? (await tx.query<Record<string, unknown>>('SELECT * FROM app_private.ghq_message_deliveries($1::uuid)',
+        [contactId])).rows.map(d => [d.message_id as string, d]) : []);
       return {
         contact: { id: c.id, name: c.display_name, company: c.company_name, lifecycle: c.lifecycle_status, source: c.source,
           owner: person(byId, c.owner_user_id as string | null), rowVersion: Number(c.row_version), createdAt: iso(c.created_at) },
@@ -329,8 +368,7 @@ export class GroupHqStaffCrm {
               name: a.actor_kind === 'webhook' ? 'Customer (inbound)' : a.actor_kind === 'worker' ? 'Automation' : 'System' },
             sender: message ? { id: message.sender_id, label: message.sender_label, address: message.sender_address,
               transport: message.sender_transport } : null,
-            delivery: message ? { messageId: message.id, direction: message.direction, status: message.status, error: message.error,
-              settledAt: iso(message.settled_at) } : null,
+            delivery: message ? deliveryView(message, deliveries.get(message.id as string)) : null,
             owner: a.activity_type === 'crm.contact.assigned' ? { from: person(byId, meta.fromOwnerUserId as string | null),
               to: person(byId, meta.toOwnerUserId as string | null) } : null,
             details: pickDetails(meta) };
@@ -475,23 +513,34 @@ export class GroupHqStaffCrm {
         'SELECT * FROM app_private.ghq_message_queue($1,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8::uuid,$9,$10)',
         [key, payloadHash, contactId, pointId, senderId, subject, body, replyTo, actor.name, context.requestId]);
       const row = rows[0]!;
-      const detail = await tx.query<{ status: string; address: string; label: string; channel: string; to: string }>(`
-        SELECT m.status, m.sender_address AS address, m.sender_label AS label, m.channel, p.value AS to
+      const detail = await tx.query<{ status: string; address: string; label: string; channel: string; to: string; transport: string }>(`
+        SELECT m.status, m.sender_address AS address, m.sender_label AS label, m.channel, m.sender_transport AS transport, p.value AS to
           FROM app_private.ghq_messages($1::uuid) m JOIN app.contact_points p ON p.workspace_id=app_private.current_workspace_id()
            AND p.id=m.contact_point_id WHERE m.id=$2::uuid`, [contactId, row.message_id]);
       return { ...row, ...detail.rows[0]! };
     });
-    let status = queued.status;
-    if (status === 'queued' && this.transport) {
-      // Delivered after the queue commits; the outcome is settled under the same person and membership check.
-      const outcome = await this.transport.deliver({ messageId: queued.message_id, brand: scope.brand, channel: queued.channel,
-        from: queued.address, fromLabel: queued.label, to: queued.to, subject, body }).catch(() => ({ ok: false as const, error: 'Test transport failed.' }));
-      await this.run(context, tx => tx.query('SELECT app_private.ghq_message_settle_test($1::uuid,$2,$3,$4)',
-        [queued.message_id, outcome.ok ? 'test_delivered' : 'failed', outcome.ok ? outcome.ref : null, outcome.ok ? null : outcome.error]));
-      status = outcome.ok ? 'test_delivered' : 'failed';
+    let status = queued.status, code: string | null = null;
+    const transport = this.transportFor(queued.transport);
+    if (status === 'queued' && transport) {
+      // Handed over after the queue commits, under the same person: a live transport claims the message again, re-checks
+      // it and settles it itself; the test transport's answer is settled here. A replayed command is never sent twice:
+      // the message is no longer 'queued' once it has been handed over.
+      const outcome = await transport.deliver({ messageId: queued.message_id, brand: scope.brand, channel: queued.channel,
+        from: queued.address, fromLabel: queued.label, to: queued.to, subject, body, workspaceId: scope.workspaceId,
+        transport: queued.transport, actorUserId: actor.userId, requestId: context.requestId })
+        .catch((): StaffDeliveryOutcome => ({ ok: false, error: 'Transport failed.' }));
+      if ('settled' in outcome) {
+        code = outcome.code;
+        status = (await this.run(context, tx => tx.query<{ status: string }>('SELECT m.status FROM app_private.ghq_messages($1::uuid) m WHERE m.id=$2::uuid',
+          [contactId, queued.message_id]))).rows[0]?.status ?? outcome.status;
+      } else if (queued.transport === 'test') {
+        await this.run(context, tx => tx.query('SELECT app_private.ghq_message_settle_test($1::uuid,$2,$3,$4)',
+          [queued.message_id, outcome.ok ? 'test_delivered' : 'failed', outcome.ok ? outcome.ref : null, outcome.ok ? null : outcome.error]));
+        status = outcome.ok ? 'test_delivered' : 'failed';
+      }
     }
     return { contactId, messageId: queued.message_id, activityId: queued.activity_id, senderId: queued.sender_id,
-      senderAddress: queued.address, status, disposition: queued.replayed ? 'replayed' : 'applied' };
+      senderAddress: queued.address, senderTransport: queued.transport, status, code, disposition: queued.replayed ? 'replayed' : 'applied' };
   }
 
   private async activity(context: DatabaseRequestContext, input: Record<string, unknown>, actor: StaffActor) {
@@ -536,6 +585,17 @@ function categorise(type: string, meta: Record<string, unknown>): string | null 
     case 'crm.opportunity.stage_changed': return meta.status === 'won' ? 'salesClosed' : meta.status === 'open' ? 'dealsProgressed' : 'dealsLost';
     default: return null;
   }
+}
+/** A message's delivery as the timeline shows it: the 0160 state, and with 0161 the attempts, holds and history. */
+function deliveryView(message: Record<string, unknown>, detail?: Record<string, unknown>) {
+  const base = { messageId: message.id, direction: message.direction, status: message.status, error: message.error,
+    settledAt: iso(message.settled_at) };
+  if (!detail) return base;
+  const events = Array.isArray(detail.events) ? detail.events as Record<string, unknown>[] : [];
+  return { ...base, attempts: Number(detail.attempts ?? 0), nextAttemptAt: iso(detail.next_attempt_at), holdReason: detail.hold_reason ?? null,
+    failureCode: detail.failure_code ?? null, providerMessageId: detail.provider_message_id ?? null, acceptedAt: iso(detail.accepted_at),
+    deliveredAt: iso(detail.delivered_at),
+    events: events.map(e => ({ attempt: Number(e.attempt ?? 0), kind: e.kind, code: e.code ?? null, detail: e.detail ?? null, at: e.at ?? null })) };
 }
 function memberView(m: Member) {
   return { userId: m.user_id, name: m.display_name, email: m.email, role: m.role, status: m.status, revokedAt: iso(m.revoked_at) };

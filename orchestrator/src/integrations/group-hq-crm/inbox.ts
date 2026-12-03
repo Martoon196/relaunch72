@@ -125,7 +125,7 @@ export interface InboxCrmOptions {
   /** Named staff (0160): a runner that revalidates the actor's own write access in every transaction. */
   staffRunner?: CrmTransactionRunner;
   /** Named staff (0160): where a staff message goes. Only a test transport exists; without one a message stays queued. */
-  staffTransport?: StaffMessageTransport;
+  staffTransport?: StaffMessageTransport | readonly StaffMessageTransport[];
 }
 /** Read-only actions a member of staff may call besides the staff actions themselves. */
 const STAFF_READS = new Set(['leads', 'contact', 'search']);

@@ -35,7 +35,8 @@ import { assertExpectedDatabaseInstallation } from '../db/installation-identity.
 import { requestDatabaseContext } from '../db/rls.js';
 import { createGroupHqCrmReadMount, loadGroupHqCrmConfig } from '../integrations/group-hq-crm/read.js';
 import { createGroupHqInboxCrmMount, createInboxCrmRunner, loadInboxCrmConfig, type InboxCrmConfig } from '../integrations/group-hq-crm/inbox.js';
-import { RecordingTestTransport } from '../integrations/group-hq-crm/staff.js';
+import { RecordingTestTransport, type StaffMessageTransport } from '../integrations/group-hq-crm/staff.js';
+import { PostmarkStaffEmailProvider, StaffEmailTransport, StubStaffEmailProvider, staffEmailBrands, staffEmailMode } from '../integrations/group-hq-crm/staff-email.js';
 import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/leadrelay/crm-feed.js';
 import { createGroupHqWebinarsReadMount } from '../integrations/group-hq-crm/webinars.js';
 import { GroupHqHandoff, loadGroupHqSsoConfig } from './group-hq-sso.js';
@@ -1537,6 +1538,7 @@ export async function buildPgPortalPlatform(
       console.warn(`Group HQ sign-in handoff is not configured correctly; password sign-in remains available. ${error instanceof Error ? error.message : ''}`.trim());
     }
     let groupHqInboxCrm: ReturnType<typeof createGroupHqInboxCrmMount> | undefined;
+    let stopStaffEmailSweep: (() => void) | undefined;
     let inboxConfig: InboxCrmConfig | undefined, inboxConfigFailed = false;
     try { inboxConfig = loadInboxCrmConfig(env); } catch { inboxConfigFailed = true; }
     // LeadRelay → CRM feed: writes as the brand's Group HQ inbox owner on the CRM command identity, exactly like the
@@ -1545,9 +1547,27 @@ export async function buildPgPortalPlatform(
       log: line => (line.includes('"level":"warn"') || line.startsWith('LeadRelay CRM feed is off') ? console.warn : console.info)(line) });
     try {
       if (inboxConfigFailed) throw new Error('Inbox command configuration is invalid');
-      // Named staff (0160): only the in-process test transport exists. Without it a staff message stays visibly queued.
-      const staffTransport = env.GHQ_STAFF_TEST_TRANSPORT === 'enabled' ? new RecordingTestTransport() : undefined;
-      if (inboxConfig) groupHqInboxCrm = createGroupHqInboxCrmMount(webPool, commandPool, inboxConfig, { leadrelayFeed, emailProtection, staffTransport });
+      // Named staff (0160): the in-process test transport, when enabled. Staff email (0161): a sender bound to the brand's
+      // own email connection goes through StaffEmailTransport, only when GHQ_STAFF_EMAIL is 'stub' or 'live' (default off:
+      // such messages stay visibly queued) and only for GHQ_STAFF_EMAIL_BRANDS (default kp).
+      const staffTransport: StaffMessageTransport[] = env.GHQ_STAFF_TEST_TRANSPORT === 'enabled' ? [new RecordingTestTransport()] : [];
+      if (inboxConfig) {
+        const mode = staffEmailMode(env), brands = staffEmailBrands(env);
+        const workspaces = Object.fromEntries(Object.entries(inboxConfig.scopes).map(([brand, scope]) => [brand, scope.workspaceId]));
+        const staffEmail = new StaffEmailTransport({ pool: commandPool, protection: emailProtectionStore, vault: emailSendingVault,
+          provider: mode === 'live' ? new PostmarkStaffEmailProvider() : mode === 'stub' ? new StubStaffEmailProvider() : null,
+          brands, workspaces, allowed: storedSendingAllowed, eligible: workspaceId => emailConnectEligibility.allowed(workspaceId),
+          log: line => console.info(line) });
+        staffTransport.push(staffEmail);
+        if (mode !== 'off') {
+          const sweep = (): void => { for (const brand of brands) if (workspaces[brand]) void staffEmail.sweep(workspaces[brand]!).catch(() => undefined); };
+          const timer = setInterval(sweep, 60_000);
+          timer.unref?.();
+          stopStaffEmailSweep = () => clearInterval(timer);
+          console.info(`Group HQ staff email: ${mode} for ${brands.join(', ') || 'no brand'}.`);
+        }
+        groupHqInboxCrm = createGroupHqInboxCrmMount(webPool, commandPool, inboxConfig, { leadrelayFeed, emailProtection, staffTransport });
+      }
     } catch {
       console.warn('Group HQ inbox command bridge is unavailable; customer workspaces remain mounted.');
     }
@@ -1761,6 +1781,7 @@ export async function buildPgPortalPlatform(
       async close(): Promise<void> {
         if (closed) return;
         closed = true;
+        stopStaffEmailSweep?.();
         await Promise.all(pools.map((pool) => pool.end()));
       },
     };

@@ -23,6 +23,7 @@ import { EMAIL_ALLOWLIST_CHECKSUM, EMAIL_ALLOWLIST_MIGRATION } from '../../src/d
 import { AFFILIATE_CHECKSUM, AFFILIATE_MIGRATION } from '../../src/db/affiliate-schema.js';
 import { MHP_BOOK_CRM_CHECKSUM, MHP_BOOK_CRM_MIGRATION } from '../../src/db/mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_CHECKSUM, GROUP_HQ_STAFF_MIGRATION } from '../../src/db/group-hq-staff-schema.js';
+import { GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_MIGRATION } from '../../src/db/group-hq-staff-email-schema.js';
 
 async function fixtureDirectory(): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), 'r72-runtime-ledger-'));
@@ -723,12 +724,14 @@ test('book trigger retirement (159) cutover requires the exact applied Affiliate
 });
 
 test('named staff (160) cutover requires the exact applied book trigger retirement (159) and Affiliate Studio (158), and nothing beyond it', async()=>{
-  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  // The exact 160-file release, reconstructed from today's source (161 is a separate release).
+  const all=(await discoverMigrations()).slice(0,160).map(({filename,checksum})=>({filename,checksum}));
+  const releaseDir=await prefixDirectory(160,'staff160-cutover');
   assert.equal(all.length,160);
   assert.deepEqual(all[159],{filename:GROUP_HQ_STAFF_MIGRATION,checksum:GROUP_HQ_STAFF_CHECKSUM});
   assert.deepEqual(all[158],{filename:MHP_BOOK_CRM_MIGRATION,checksum:MHP_BOOK_CRM_CHECKSUM});
   const through159=all.slice(0,159), staff=all[159]!;
-  const capable=(rows:typeof all,dir?:string)=>assertRuntimeSchemaCurrent(runtimePool(rows),dir,{});
+  const capable=(rows:typeof all,dir:string=releaseDir)=>assertRuntimeSchemaCurrent(runtimePool(rows),dir,{});
   // Exactly 0160 pending (the code goes out first), or applied: ready.
   await capable(through159); await capable(all);
   // Two pending (0159 and 0160): not ready.
@@ -758,6 +761,58 @@ test('named staff (160) cutover requires the exact applied book trigger retireme
   const crlf=await variant('crlf',GROUP_HQ_STAFF_MIGRATION,sql.replace(/\n/g,'\r\n'));
   await capable(through159,crlf);
   assert.equal(createHash('sha256').update(sql,'utf8').digest('hex'),GROUP_HQ_STAFF_CHECKSUM);
+});
+
+test('staff email (161) cutover requires the exact applied named staff (160) and book trigger retirement (159), and nothing beyond it', async()=>{
+  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  assert.equal(all.length,161);
+  assert.deepEqual(all[160],{filename:GROUP_HQ_STAFF_EMAIL_MIGRATION,checksum:GROUP_HQ_STAFF_EMAIL_CHECKSUM});
+  assert.deepEqual(all[159],{filename:GROUP_HQ_STAFF_MIGRATION,checksum:GROUP_HQ_STAFF_CHECKSUM});
+  const through160=all.slice(0,160), email=all[160]!;
+  const capable=(rows:typeof all,dir?:string)=>assertRuntimeSchemaCurrent(runtimePool(rows),dir,{});
+  // Exactly 0161 pending (the code goes out first), or applied: ready.
+  await capable(through160); await capable(all);
+  // Two pending (0160 and 0161): not ready.
+  await assert.rejects(capable(all.slice(0,159)),/schema is behind by 2/);
+  // 0161 applied with another checksum, or out of order: not ready.
+  await assert.rejects(capable([...through160,{...email,checksum:'0'.repeat(64)}]),/checksum changed/);
+  await assert.rejects(capable([...all.slice(0,159),email]),/not a contiguous prefix|behind/);
+  // 0160 or 0159 not exactly as released: not ready.
+  await assert.rejects(capable([...through160.slice(0,159),{...through160[159]!,checksum:'0'.repeat(64)}]),/checksum changed/);
+  await assert.rejects(capable([...through160.slice(0,158),{...through160[158]!,checksum:'0'.repeat(64)},through160[159]!]),/checksum changed/);
+  await assert.rejects(capable([...all,{filename:'0162_unknown.sql',checksum:'a'.repeat(64)}]),/migration not present/);
+  // A build whose 0161 file was renamed, or changed by one byte, is not admitted while it is pending.
+  const source=await discoverMigrations();
+  const variant=async(label:string,name:string,sql:string)=>{
+    const dir=await mkdtemp(path.join(tmpdir(),`r72-staff161-${label}-`));
+    await Promise.all(source.slice(0,160).map(m=>writeFile(path.join(dir,m.filename),m.sql,'utf8')));
+    await writeFile(path.join(dir,name),sql,'utf8');
+    return dir;
+  };
+  const sql=source[160]!.sql;
+  const renamed=await variant('renamed','0161_group_hq_staff_email_v2.sql',sql);
+  await assert.rejects(capable(through160,renamed),/schema is behind by 1 migration\(s\); first pending: 0161_group_hq_staff_email_v2\.sql/);
+  const altered=await variant('altered',GROUP_HQ_STAFF_EMAIL_MIGRATION,sql.replace('SET LOCAL lock_timeout=\'5s\';','SET LOCAL lock_timeout=\'6s\';'));
+  await assert.rejects(capable(through160,altered),/schema is behind by 1 migration\(s\); first pending: 0161_group_hq_staff_email\.sql/);
+  const extraByte=await variant('byte',GROUP_HQ_STAFF_EMAIL_MIGRATION,sql+' ');
+  await assert.rejects(capable(through160,extraByte),/schema is behind by 1/);
+  const crlf=await variant('crlf',GROUP_HQ_STAFF_EMAIL_MIGRATION,sql.replace(/\n/g,'\r\n'));
+  await capable(through160,crlf);
+  assert.equal(createHash('sha256').update(sql,'utf8').digest('hex'),GROUP_HQ_STAFF_EMAIL_CHECKSUM);
+});
+
+test('named staff 160 binary stays ready after the exact staff email (161) and nothing else', async()=>{
+  const directory=await prefixDirectory(160,'staff160-historical');
+  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  const rows=all.slice(0,160);
+  const check=(r:typeof rows)=>assertRuntimeSchemaCurrent(runtimePool(r),directory,{});
+  await check(rows);
+  await check([...rows,all[160]!]);
+  await assert.rejects(check([...rows,{...all[160]!,checksum:'0'.repeat(64)}]),/migration not present|checksum/);
+  await assert.rejects(check([...rows,{filename:'0161_group_hq_staff_email_v2.sql',checksum:GROUP_HQ_STAFF_EMAIL_CHECKSUM}]),/migration not present/);
+  await assert.rejects(check([...rows,all[160]!,{filename:'0162_unknown.sql',checksum:'a'.repeat(64)}]),/migration not present/);
+  // The bridge needs the exact 0160 underneath it.
+  await assert.rejects(check([...rows.slice(0,159),{...rows[159]!,checksum:'0'.repeat(64)},all[160]!]),/checksum changed|migration not present/);
 });
 
 test('book trigger retirement 159 binary stays ready after the exact named staff (160) and nothing else', async()=>{
