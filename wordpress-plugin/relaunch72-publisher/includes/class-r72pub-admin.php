@@ -151,7 +151,7 @@ class R72Pub_Admin {
 	public static function handle_lead_capture_save() {
 		self::guard( 'lead_capture_save' );
 		$settings = array( 'enabled' => '1' === self::text( 'enabled' ) );
-		foreach ( array( 'form_path', 'form_id', 'email_path', 'name_path', 'phone_path' ) as $key ) {
+		foreach ( array( 'form_path', 'form_id', 'email_path', 'name_path', 'phone_path', 'phone_format_element' ) as $key ) {
 			$settings[ $key ] = self::text( $key );
 		}
 		$settings['pilot_email'] = strtolower( self::text( 'pilot_email' ) );
@@ -395,6 +395,7 @@ class R72Pub_Admin {
 		foreach ( $fields as $key => $label ) {
 			echo '<tr><th scope="row"><label for="r72_' . esc_attr( $key ) . '">' . esc_html( $label ) . '</label></th><td><input class="regular-text code" id="r72_' . esc_attr( $key ) . '" type="' . ( 'pilot_email' === $key ? 'email' : 'text' ) . '" name="' . esc_attr( $key ) . '" value="' . esc_attr( $settings[ $key ] ) . '"></td></tr>';
 		}
+		echo '<tr><th scope="row"><label for="r72_phone_format_element">' . esc_html__( 'Thrive form element ID for phone formatting', 'relaunch72-publisher' ) . '</label></th><td><input id="r72_phone_format_element" name="phone_format_element" class="regular-text code" type="text" maxlength="100" value="' . esc_attr( $settings['phone_format_element'] ) . '" /><p class="description">' . esc_html__( 'Enter the public form wrapper ID to format usable UK and international numbers before Thrive submits them to Brevo. This applies to all submissions on that form. Leave blank to disable. Use the flat input name as the phone field path.', 'relaunch72-publisher' ) . '</p></td></tr>';
 		echo '<tr><th scope="row"><label for="r72_lead_key">' . esc_html__( 'Lead signing key', 'relaunch72-publisher' ) . '</label></th><td><input id="r72_lead_key" name="signing_key" class="regular-text" type="password" autocomplete="new-password" maxlength="256" /><p class="description">' . esc_html( R72Pub_Lead_Capture::has_secret() ? __( 'A lead signing key is saved. Leave this blank to keep it.', 'relaunch72-publisher' ) : __( 'Enter the dedicated key configured for this WordPress site in Relaunch72.', 'relaunch72-publisher' ) ) . '</p></td></tr>';
 		echo '</tbody></table>';
 		submit_button( __( 'Save Lead Capture', 'relaunch72-publisher' ) );

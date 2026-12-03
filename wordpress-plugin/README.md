@@ -13,6 +13,8 @@ WordPress queues the mapped enquiry before Thrive calls the connected API. The q
 
 An enquiry with a valid email is saved to the CRM even when the typed phone needs review. The CRM normalises usable numbers and preserves the supplied value on the follow-up task. Thrive's browser validation and Brevo mapping are managed in Thrive. Confirm the field accepts the pilot numbers before enabling the module on the live form.
 
+For a Thrive form that sends a plain-text phone field to Brevo, set **Thrive form element ID for phone formatting** to the public wrapper ID and use the flat HTML input name as the phone field path. The formatter converts usable UK and explicit international numbers before submitting the form. It applies to all submissions on that form and works with the CRM copy restricted to the pilot email. Clear the element ID to turn formatting off.
+
 With the disposable WordPress harness running, run `node --test wordpress-plugin/test-harness/lead-capture-test.mjs`. Set `WP_E2E_BASE` for a different local port.
 - `test-harness/` is a **disposable** WordPress Playground harness. Its mu-plugin exposes a token-protected test-control route and fakes image downloads; never install it on a real site.
 
