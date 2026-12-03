@@ -17,6 +17,10 @@ import { EMAIL_ALLOWLIST_MIGRATION, EMAIL_ALLOWLIST_CHECKSUM } from './email-all
 import { AFFILIATE_MIGRATION, AFFILIATE_CHECKSUM } from './affiliate-schema.js';
 import { MHP_BOOK_CRM_MIGRATION, MHP_BOOK_CRM_CHECKSUM } from './mhp-book-crm-schema.js';
 import { GROUP_HQ_STAFF_MIGRATION, GROUP_HQ_STAFF_CHECKSUM } from './group-hq-staff-schema.js';
+import { GROUP_HQ_STAFF_EMAIL_MIGRATION, GROUP_HQ_STAFF_EMAIL_CHECKSUM, GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION,
+  GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM, GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION,
+  GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM, GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION,
+  GROUP_HQ_STAFF_EMAIL_REPLIES_CHECKSUM } from './group-hq-staff-email-schema.js';
 import {
   DEFAULT_MIGRATIONS_DIR,
   discoverMigrations,
@@ -344,6 +348,30 @@ export async function assertRuntimeSchemaCurrent(
       && migrations[158]?.checksum===MHP_BOOK_CRM_CHECKSUM
       && applied.get(MHP_BOOK_CRM_MIGRATION)===MHP_BOOK_CRM_CHECKSUM
       && applied.get(GROUP_HQ_STAFF_MIGRATION)===GROUP_HQ_STAFF_CHECKSUM) applied.delete(GROUP_HQ_STAFF_MIGRATION);
+  // Successor bridge, the same shape again: a build whose bundled migrations end exactly at 160 stays ready after the
+  // exact additive 161. It helps only a 160-file build that contains this code.
+  if (migrations.length===160 && migrations[159]?.filename===GROUP_HQ_STAFF_MIGRATION
+      && migrations[159]?.checksum===GROUP_HQ_STAFF_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_MIGRATION)===GROUP_HQ_STAFF_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_MIGRATION);
+  // And once more: a 161-file build stays ready after the exact additive 162 (its unknown answers become unconfirmed and
+  // are only looked up; 0162 never answers it 'reconcile'). It helps only a 161-file build that contains this code.
+  if (migrations.length===161 && migrations[160]?.filename===GROUP_HQ_STAFF_EMAIL_MIGRATION
+      && migrations[160]?.checksum===GROUP_HQ_STAFF_EMAIL_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION);
+  // And again: a 162-file build stays ready after the exact additive 163 (the owner's review record; it never changes a
+  // message, and a 162 build never reads it). It helps only a 162-file build that contains this code.
+  if (migrations.length===162 && migrations[161]?.filename===GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION
+      && migrations[161]?.checksum===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_CONFIRM_MIGRATION)===GROUP_HQ_STAFF_EMAIL_CONFIRM_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION);
+  // And again: a 163-file build stays ready after the exact additive 164 (customer replies; a 163 build never reads its
+  // table and answers an inbound payload as before). It helps only a 163-file build that contains this code.
+  if (migrations.length===163 && migrations[162]?.filename===GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION
+      && migrations[162]?.checksum===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_REVIEW_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REVIEW_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION)===GROUP_HQ_STAFF_EMAIL_REPLIES_CHECKSUM) applied.delete(GROUP_HQ_STAFF_EMAIL_REPLIES_MIGRATION);
   validateAppliedState(migrations, applied);
   const pending = migrations.filter((migration) => !applied.has(migration.filename));
   if(methodSchemaBridgeAllowed(migrations,applied,env))return;
@@ -457,6 +485,13 @@ export async function assertRuntimeSchemaCurrent(
       && pending[0]?.filename===GROUP_HQ_STAFF_MIGRATION && pending[0]?.checksum===GROUP_HQ_STAFF_CHECKSUM
       && applied.get(MHP_BOOK_CRM_MIGRATION)===MHP_BOOK_CRM_CHECKSUM
       && applied.get(AFFILIATE_MIGRATION)===AFFILIATE_CHECKSUM) return;
+  // Staff email (161) needs the exact named staff (160) beneath it. While 161 is pending staff email answers
+  // 'staff_email_unavailable', staff messages stay queued and everything from 160 is unchanged.
+  if (migrations.length===161 && migrations[160]?.filename===GROUP_HQ_STAFF_EMAIL_MIGRATION
+      && migrations[159]?.filename===GROUP_HQ_STAFF_MIGRATION && pending.length===1
+      && pending[0]?.filename===GROUP_HQ_STAFF_EMAIL_MIGRATION && pending[0]?.checksum===GROUP_HQ_STAFF_EMAIL_CHECKSUM
+      && applied.get(GROUP_HQ_STAFF_MIGRATION)===GROUP_HQ_STAFF_CHECKSUM
+      && applied.get(MHP_BOOK_CRM_MIGRATION)===MHP_BOOK_CRM_CHECKSUM) return;
   if (migrations.length===143 && pending.length===1 && pending[0]?.filename===DIRECT_WA_MIGRATION
       && pending[0]?.checksum===DIRECT_WA_CHECKSUM && applied.get(MHP_PAYMENTS_LIVE_MIGRATION)===MHP_PAYMENTS_LIVE_CHECKSUM) return;
   // 0123 only revokes an unintended PUBLIC execute grant on an internal SMS

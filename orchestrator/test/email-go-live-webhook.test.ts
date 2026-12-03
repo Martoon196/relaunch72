@@ -55,7 +55,7 @@ test('the webhook list reads Status in any letter case and says when it is absen
     assert.deepEqual(answer, { verified: false, reason: 'failed', failing: [{ trigger: 'Bounce', status: 401 }] }, shape);
     assert.doesNotMatch(JSON.stringify(answer), /Remote server|https:|secret-ish/u, 'no Postmark text and no URL');
   }
-  assert.equal(postmark.servers[0]!.webhooks[0]!.status, 'unverified', 'Postmark marked it unverified');
+  assert.equal(postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast')[0]!.status, 'unverified', 'Postmark marked it unverified');
   // Anything else is the usual typed error, without Postmark's text.
   postmark.failOn(c => c.path.endsWith('/verify'), 503);
   await assert.rejects(api.verifyWebhook(hook.id), (e: unknown) => e instanceof PostmarkAccountError && e.category === 'busy' && e.status === 503);
@@ -205,7 +205,7 @@ async function page() {
   for (const domain of postmark.domains) { domain.dkimVerified = true; domain.returnPathVerified = true; }
   await call('POST', '/portal/email/check', form);
   assert.equal(store.row!.status, 'verified');
-  const hooks = () => postmark.servers[0]!.webhooks;
+  const hooks = () => postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast');
   const writes = () => postmark.calls.filter(c => c.method !== 'GET' && c.path.startsWith('/webhooks')).map(c => `${c.method} ${c.path.replace(/[0-9]+/gu, 'N')}`);
   const repairLines = () => logs.map(line => JSON.parse(line) as Record<string, unknown>).filter(line => line.event === 'email.connections.bounce_repair');
   return { postmark, store, protection, call, form, hooks, writes, logs, repairLines, setSecret: (value: string) => { secret = value; } };
@@ -232,7 +232,8 @@ test('the Repair bounce reporting button appears only after Go live could not co
   // The refusal was logged with its reason; nothing was created or deleted by Go live.
   const line = h.logs.map(l => JSON.parse(l) as Record<string, unknown>).find(l => l.event === 'email.protection.go_live_webhook')!;
   assert.deepEqual([line.reason, line.statusPresent, line.failing], ['verify_failed', false, [{ trigger: 'Bounce', status: 401 }]]);
-  assert.deepEqual(h.writes(), ['POST /webhooks', 'POST /webhooks/N/verify'], 'Connect\'s create, then only a verify');
+  // Connect's two creates (Broadcast, then outbound), then only a verify of the Broadcast one.
+  assert.deepEqual(h.writes(), ['POST /webhooks', 'POST /webhooks', 'POST /webhooks/N/verify'], 'Connect\'s creates, then only a verify');
 });
 
 test('Repair bounce reporting: a listed webhook that can now be verified is verified in place (nothing created or deleted), then Go live proceeds', async () => {
@@ -253,7 +254,7 @@ test('Repair bounce reporting: a listed webhook that can now be verified is veri
   assert.ok(response.body.includes('Bounce reporting is working again. Press Go live again.'));
   assert.doesNotMatch(response.body, /repair-bounces/u, 'the button goes once it is confirmed');
   assert.deepEqual(h.hooks().map(hook => [hook.id, hook.status]), [[before[0], 'verified']]);
-  assert.deepEqual(h.writes(), ['POST /webhooks', 'POST /webhooks/N/verify', 'POST /webhooks/N/verify', 'POST /webhooks/N/verify'], 'no create, edit or delete');
+  assert.deepEqual(h.writes(), ['POST /webhooks', 'POST /webhooks', 'POST /webhooks/N/verify', 'POST /webhooks/N/verify', 'POST /webhooks/N/verify'], 'no create, edit or delete');
   assert.equal(h.store.row!.status, 'verified', 'the connection is untouched');
   assert.deepEqual(h.repairLines().map(l => [l.reason, l.confirmed]), [['verify_failed', false], ['verified_after_verify', true]]);
   response = await h.call('POST', '/portal/email/go-live', h.form);
@@ -268,7 +269,7 @@ test('Repair bounce reporting: a listed webhook that can now be verified is veri
 
 test('Repair bounce reporting: a webhook gone at Postmark is made again by the existing repair, once, with its secret in force first; then Check and Go live', async () => {
   const h = await page();
-  h.hooks().length = 0;
+  for (const hook of h.hooks()) h.postmark.servers[0]!.webhooks.splice(h.postmark.servers[0]!.webhooks.indexOf(hook), 1);
   let response = await h.call('POST', '/portal/email/go-live', h.form);
   assert.match(response.body, repairButton);
   h.setSecret('whsec-after-repair-0123456789-abcdefghijkl');
@@ -289,7 +290,7 @@ test('Repair bounce reporting: a webhook gone at Postmark is made again by the e
   assert.ok(buttons(response.body).includes('Check'));
   assert.equal(h.postmark.count('POST', /^\/webhooks$/u), count);
   // Still failing while waiting for Check: the repair button is on this screen too.
-  h.postmark.servers[0]!.webhooks[0]!.status = 'unverified';
+  h.postmark.servers[0]!.webhooks.filter(w => w.stream === 'broadcast')[0]!.status = 'unverified';
   h.postmark.verify = async () => false;
   response = await h.call('POST', '/portal/email/repair-bounces', h.form);
   assert.match(response.body, repairButton);
@@ -484,7 +485,7 @@ test('a full repair for a business already approved and live does not ask for Go
   const h = await page();
   h.store.row!.mode = 'live';
   h.store.row!.goLiveApprovedAt = '2026-11-10T00:00:00.000Z';
-  h.hooks().length = 0;
+  for (const hook of h.hooks()) h.postmark.servers[0]!.webhooks.splice(h.postmark.servers[0]!.webhooks.indexOf(hook), 1);
   const response = await h.call('POST', '/portal/email/repair-bounces', h.form);
   assert.ok(response.body.includes('Bounce reporting was set up again. Press Check below to confirm your records, then send a test to yourself. Your marketing emails go out again once that test arrives.'));
   assert.doesNotMatch(response.body, /press Go live/iu);

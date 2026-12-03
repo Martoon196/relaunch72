@@ -114,7 +114,11 @@ export interface PostmarkWebhook {
   readonly statusPresent?: boolean;
   /** The HTTP Basic password stored on the webhook (non-enumerable), compared with ours and then dropped. */
   readonly password: string | null;
+  /** The triggers Postmark lists as enabled (known type names only), or null when the answer carried no Triggers. */
+  readonly triggers?: readonly string[] | null;
 }
+/** The triggers a webhook of ours may ask for. Never Open, Click or Delivery, and never message content. */
+export type BounceWebhookTrigger = 'Bounce' | 'SpamComplaint' | 'SubscriptionChange';
 export interface PostmarkDomainSummary { readonly id: number; readonly name: string }
 export interface PostmarkDomain {
   readonly id: number; readonly name: string;
@@ -128,7 +132,8 @@ export interface PostmarkServerApi {
   listBroadcastStreams(includeArchived?: boolean): Promise<readonly PostmarkStream[]>;
   createBroadcastStream(id: string, name: string): Promise<PostmarkStream>;
   listWebhooks(stream: string): Promise<readonly PostmarkWebhook[]>;
-  createWebhook(input: { url: string; stream: string; username: string; password: string }): Promise<PostmarkWebhook>;
+  /** triggers: which events Postmark posts (default Bounce, SpamComplaint and SubscriptionChange). */
+  createWebhook(input: { url: string; stream: string; username: string; password: string; triggers?: readonly BounceWebhookTrigger[] }): Promise<PostmarkWebhook>;
   deleteWebhook(id: number): Promise<void>;
   /**
    * POST /webhooks/{id}/verify: Postmark tests our endpoint for each enabled trigger and marks the webhook verified or
@@ -202,10 +207,13 @@ function readWebhook(value: unknown): PostmarkWebhook | null {
   const statusPresent = Object.prototype.hasOwnProperty.call(value, 'Status') && value.Status !== null && value.Status !== undefined;
   const raw = typeof value.Status === 'string' ? value.Status.trim().toLowerCase() : null;
   const status = raw === 'verified' || raw === 'unverified' ? raw : null;
-  return Object.freeze(hidden({ id, url, stream, username, status, statusPresent } as PostmarkWebhook, 'password', text(auth.Password, 400)));
+  const triggers = record(value.Triggers) ? Object.freeze(Object.entries(value.Triggers)
+    .filter(([name, setting]) => TRIGGER_TYPES.has(name) && record(setting) && setting.Enabled === true).map(([name]) => name).sort()) : null;
+  return Object.freeze(hidden({ id, url, stream, username, status, statusPresent, triggers } as PostmarkWebhook, 'password', text(auth.Password, 400)));
 }
 
 const TRIGGER_TYPES = new Set(['Open', 'Click', 'Delivery', 'Bounce', 'SpamComplaint', 'SubscriptionChange', 'Inbound']);
+const DEFAULT_TRIGGERS: readonly BounceWebhookTrigger[] = Object.freeze(['Bounce', 'SpamComplaint', 'SubscriptionChange']);
 /** The failing triggers of a verification answer (Results[].Success false): known type names and numbers only, at most 10. */
 function failingTriggersOf(body: unknown): WebhookTriggerFailure[] {
   if (!record(body) || !Array.isArray(body.Results)) return [];
@@ -345,11 +353,13 @@ export function createPostmarkServerApi(input: { serverToken: string; fetch?: Fe
       if (!record(body) || !Array.isArray(body.Webhooks)) throw new PostmarkAccountError('invalid_response');
       return Object.freeze(body.Webhooks.map(readWebhook).filter((hook): hook is PostmarkWebhook => hook !== null));
     },
-    async createWebhook({ url, stream, username, password }) {
-      // Bounces, spam reports and subscription changes only; no message content is ever asked for.
+    async createWebhook({ url, stream, username, password, triggers = DEFAULT_TRIGGERS }) {
+      // Bounces, spam reports and (by default) subscription changes only; no message content is ever asked for.
+      const on = new Set(triggers);
       const hook = readWebhook(await call('POST', '/webhooks', {
         Url: url, MessageStream: stream, HttpAuth: { Username: username, Password: password },
-        Triggers: { Bounce: { Enabled: true, IncludeContent: false }, SpamComplaint: { Enabled: true, IncludeContent: false }, SubscriptionChange: { Enabled: true } },
+        Triggers: { Bounce: { Enabled: on.has('Bounce'), IncludeContent: false }, SpamComplaint: { Enabled: on.has('SpamComplaint'), IncludeContent: false },
+          SubscriptionChange: { Enabled: on.has('SubscriptionChange') } },
       }));
       if (!hook) throw new PostmarkAccountError('invalid_response');
       return hook;

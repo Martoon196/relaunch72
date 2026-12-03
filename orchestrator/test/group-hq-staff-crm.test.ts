@@ -15,7 +15,7 @@ test('staff actions are a closed list and owner controls are refused to staff be
   let touched = 0;
   const runner: CrmTransactionRunner = { async run() { touched++; throw new Error('not reached'); } };
   const crm = new GroupHqStaffCrm(runner);
-  for (const action of ['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus'])
+  for (const action of ['staffTeam', 'staffGrant', 'staffRevoke', 'senderSave', 'senderSetStatus', 'staffEmailReviews', 'staffEmailReviewClose', 'staffEmailInbound'])
     await refuses(crm.execute(action, {}, scope, staff, requestId), 403, 'owner_only');
   await refuses(crm.execute('staffDropTables', {}, scope, staff, requestId), 400, 'invalid_action');
   assert.equal(touched, 0);
@@ -41,12 +41,29 @@ test('database refusals from the 0160 functions become plain bridge answers, and
     scope, staff, requestId), 400, 'invalid_request');
 });
 
+test('email review close (0163): only "unconfirmed" with a reason is accepted, before any database work; refusals keep their code', async () => {
+  const owner = { ...staff, canManage: true };
+  const unused: CrmTransactionRunner = { async run() { throw new Error('input should have been refused first'); } };
+  const close = { messageId: '5e6f7081-92a3-44b5-8d6e-7f8091021324', outcome: 'unconfirmed', reason: 'Called the contact; not received.', commandKey: 'r-1' };
+  for (const outcome of ['delivered', 'failed', 'sent', '', undefined])
+    await refuses(new GroupHqStaffCrm(unused).execute('staffEmailReviewClose', { ...close, outcome }, scope, owner, requestId), 400, 'invalid_request');
+  for (const reason of ['', '   ', undefined, 'x'.repeat(2001)])
+    await refuses(new GroupHqStaffCrm(unused).execute('staffEmailReviewClose', { ...close, reason }, scope, owner, requestId), 400, 'invalid_request');
+  await refuses(new GroupHqStaffCrm(unused).execute('staffEmailReviewClose', { ...close, messageId: 'nope' }, scope, owner, requestId), 400, 'invalid_request');
+  const failing = (message: string): CrmTransactionRunner => ({ async run() { throw new Error(message); } });
+  for (const code of ['review_not_open', 'review_closed', 'request_conflict'])
+    await refuses(new GroupHqStaffCrm(failing(`ghq:${code}`)).execute('staffEmailReviewClose', close, scope, owner, requestId), 409, code);
+  await refuses(new GroupHqStaffCrm(failing('ghq:not_found')).execute('staffEmailReviewClose', close, scope, owner, requestId), 404, 'not_found');
+  await refuses(new GroupHqStaffCrm(failing('ghq:forbidden')).execute('staffEmailReviewClose', close, scope, owner, requestId), 403, 'forbidden_scope');
+});
+
 test('the test transport records instead of sending, can be told to fail once, and keeps a bounded record', async () => {
   const transport = new RecordingTestTransport();
-  const message = { messageId: 'm', brand: 'piuk', channel: 'email', from: 'hello@brand.example', fromLabel: 'Brand', to: 'person@example.test', subject: null, body: 'x' };
+  const message = { messageId: 'm', brand: 'piuk', channel: 'email', from: 'hello@brand.example', fromLabel: 'Brand', to: 'person@example.test', subject: null, body: 'x',
+    workspaceId: 'w', transport: 'test', actorUserId: 'u', requestId: 'r' };
   assert.deepEqual(await transport.deliver(message), { ok: true, ref: 'test:m' });
   transport.failNext = true;
-  assert.equal((await transport.deliver(message)).ok, false);
+  assert.deepEqual(await transport.deliver(message), { ok: false, error: 'Test transport refused this message.' });
   for (let i = 0; i < 250; i++) await transport.deliver({ ...message, messageId: `m${i}` });
   assert.equal(transport.delivered.length, 200);
   assert.equal(transport.delivered.at(-1)!.messageId, 'm249');

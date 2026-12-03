@@ -59,6 +59,8 @@ export interface PostmarkAddressEvent {
   readonly counts: boolean;
   /** SubscriptionChange only: who changed it (Postmark: Recipient, Customer or Admin). */
   readonly origin?: string | null;
+  /** Bounce and SpamComplaint: Postmark's id of the message the event is about (its MessageID). */
+  readonly providerMessageId?: string | null;
 }
 export type PostmarkWebhookReading =
   | { readonly outcome: 'event'; readonly event: PostmarkAddressEvent }
@@ -100,7 +102,8 @@ export function readPostmarkWebhook(payload: unknown): PostmarkWebhookReading {
     // Postmark says it did NOT switch the address off, so it will keep sending and its list will not show it.
     // Blocking every email and stopping the person for good on that would outlive Postmark's own view: count it instead.
     if (kind === 'hard_bounce' && payload.Inactive === false) kind = 'soft_bounce';
-    return { outcome: 'event', event: Object.freeze({ eventId: `bounce:${id}`, kind, email, stream, serverId, at, metadata: metadata(payload.Metadata), counts: true }) };
+    return { outcome: 'event', event: Object.freeze({ eventId: `bounce:${id}`, kind, email, stream, serverId, at, metadata: metadata(payload.Metadata), counts: true,
+      providerMessageId: typeof payload.MessageID === 'string' && /^[A-Za-z0-9._:-]{1,200}$/u.test(payload.MessageID) ? payload.MessageID : null }) };
   }
   if (payload.RecordType === 'SubscriptionChange') {
     const email = normalizeBounceEmail(payload.Recipient), at = instant(payload.ChangedAt);

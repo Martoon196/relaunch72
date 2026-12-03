@@ -21,6 +21,12 @@
  * sample addresses. For a stored connection, an event whose ServerID is not the
  * connection's own, or that cannot be read, is therefore answered 200 and
  * nothing is recorded. Configured sources behave exactly as before.
+ *
+ * Staff one-to-one email (Group HQ, 0162) goes out on a stored connection's transactional stream ('outbound'), which is
+ * not one of the source's marketing streams. With a staff bounce sink set, a bounce or spam complaint on that stream is
+ * handed to it with the workspace of THIS authenticated source and the event's own ghq_message_id; the sink acts only on
+ * that workspace's own message, provider message id and recipient. It is counted for sender protection like the
+ * connection's other bounces. Without a sink, that stream is ignored exactly as before.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -30,6 +36,7 @@ import { factBlockReason } from './policy.js';
 import { parsePostmarkJson, readPostmarkWebhook } from './postmark-events.js';
 import type { EmailBounceService } from './service.js';
 import { readPostmarkCounter } from './postmark-events.js';
+import { isPostmarkInbound } from '../integrations/group-hq-crm/staff-email-inbound.js';
 import { OWN_DELETE_WINDOW_MS } from './service.js';
 
 /** A reactivation that is not the recipient's own, this long after an owner's lift for the address, is still ours. */
@@ -37,6 +44,8 @@ const OWNER_LIFT_WINDOW_MS = 24 * 60 * 60_000;
 
 export const POSTMARK_BOUNCE_WEBHOOK_PREFIX = '/api/provider-webhooks/postmark/';
 export const POSTMARK_BOUNCE_WEBHOOK_MAX_BODY_BYTES = 256 * 1024;
+/** A customer's reply can carry attachments; Postmark posts them inline (base64). Larger ones are refused and retried. */
+export const POSTMARK_INBOUND_WEBHOOK_MAX_BODY_BYTES = 10 * 1024 * 1024;
 export const POSTMARK_BOUNCE_WEBHOOK_SECRET_HEADER = 'x-postmark-webhook-secret';
 
 const LIMITER_PURGE_ABOVE = 20_000, LIMITER_MAX_KEYS = 40_000;
@@ -168,10 +177,28 @@ export function createPostmarkBounceWebhook(input: { service: EmailBounceService
       }
       const contentType = String(req.headers['content-type'] ?? '').split(';', 1)[0]!.trim().toLowerCase();
       if (contentType !== 'application/json') return refuse(415, { error: 'unsupported_media_type' });
-      let payload: unknown, size = 0;
-      try { const body = await readBody(req, POSTMARK_BOUNCE_WEBHOOK_MAX_BODY_BYTES); size = body.length; payload = parsePostmarkJson(body.toString('utf8')); }
-      catch (error) {
+      let payload: unknown, size = 0, raw: Buffer = Buffer.alloc(0);
+      // A stored connection that takes staff email replies (0164) reads an inbound email up to its larger limit.
+      const inbound = source.connection ? service.staffInbound : null;
+      try {
+        raw = await readBody(req, inbound ? POSTMARK_INBOUND_WEBHOOK_MAX_BODY_BYTES : POSTMARK_BOUNCE_WEBHOOK_MAX_BODY_BYTES);
+        size = raw.length; payload = parsePostmarkJson(raw.toString('utf8'));
+      } catch (error) {
         send(res, error instanceof BodyTooLarge ? 413 : 400, { error: error instanceof BodyTooLarge ? 'payload_too_large' : 'invalid_json' });
+        return true;
+      }
+      if (inbound && isPostmarkInbound(payload)) {
+        // A customer's reply to a staff email. The workspace is this source's; the email decides nothing about it.
+        let result: { outcome: string; reason: string | null; replayed: boolean };
+        try { result = await inbound.record({ workspaceId: source.workspaceId, payload, rawBody: raw }); }
+        catch {
+          log(JSON.stringify({ event: 'email.bounces.webhook_effect_failed', source: source.key, kind: 'inbound' }));
+          send(res, 503, { error: 'temporarily_unavailable' }, { 'retry-after': '60' });
+          return true;
+        }
+        log(JSON.stringify({ event: 'email.bounces.webhook_inbound', source: source.key, outcome: result.outcome, reason: result.reason,
+          replayed: result.replayed }));
+        send(res, 200, { received: true, outcome: 'inbound', inbound: result.outcome, replayed: result.replayed });
         return true;
       }
       const reading = readPostmarkWebhook(payload);
@@ -184,7 +211,9 @@ export function createPostmarkBounceWebhook(input: { service: EmailBounceService
       // Sender protection's counter for a stored connection's own server and stream (0156), whatever the blocking reads.
       const counter = readPostmarkCounter(payload);
       const countIt = async (): Promise<void> => {
-        if (!source.connection || !service.counterSink || !counter || !source.serverId || counter.serverId !== source.serverId || !source.streams.has(counter.stream)) return;
+        const staffStream = service.staffBounces?.stream;
+        if (!source.connection || !service.counterSink || !counter || !source.serverId || counter.serverId !== source.serverId
+            || !(source.streams.has(counter.stream) || counter.stream === staffStream)) return;
         await service.counterSink({ workspaceId: source.workspaceId, kind: counter.kind, key: counter.key, at: counter.at });
       };
       if (reading.outcome === 'ignored') {
@@ -204,6 +233,29 @@ export function createPostmarkBounceWebhook(input: { service: EmailBounceService
         // The right secret on another server's webhook is a set-up mistake; refuse it loudly, apply nothing.
         log(JSON.stringify({ event: 'email.bounces.webhook_wrong_server', source: source.key }));
         send(res, 403, { error: 'wrong_server' });
+        return true;
+      }
+      const staff = source.connection ? service.staffBounces : null;
+      if (staff && event.stream === staff.stream && !source.streams.has(event.stream)) {
+        const messageId = event.metadata.ghq_message_id;
+        // Only a bounce or a complaint names the message it is about; a subscription change on this stream is not acted on.
+        if (event.kind === 'resubscribed' || !event.counts || !messageId) {
+          log(JSON.stringify({ event: 'email.bounces.webhook_staff_ignored', source: source.key, kind: event.kind }));
+          send(res, 200, { received: true, outcome: 'ignored' });
+          return true;
+        }
+        let staffOutcome: string;
+        try {
+          staffOutcome = await staff.record({ workspaceId: source.workspaceId, messageId, providerMessageId: event.providerMessageId ?? null,
+            email: event.email, kind: event.kind, eventId: event.eventId, at: event.at });
+          await countIt();
+        } catch {
+          log(JSON.stringify({ event: 'email.bounces.webhook_effect_failed', source: source.key, kind: event.kind, stream: 'staff' }));
+          send(res, 503, { error: 'temporarily_unavailable' }, { 'retry-after': '60' });
+          return true;
+        }
+        log(JSON.stringify({ event: 'email.bounces.webhook_staff', source: source.key, kind: event.kind, outcome: staffOutcome }));
+        send(res, 200, { received: true, outcome: event.kind, staff: staffOutcome });
         return true;
       }
       const streamKind = source.streams.get(event.stream);
