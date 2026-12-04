@@ -10,6 +10,7 @@ import {
   OptimisticConflictError,
 } from './errors.js';
 import { CrmPgRepository } from './repository.js';
+import { CRM_CONVERSATION_CHANNELS } from './types.js';
 import type {
   CompleteTaskCommand,
   CompleteTaskResult,
@@ -20,6 +21,8 @@ import type {
   CreateLeadResult,
   CrmCommandDependencies,
   LeadContactPointInput,
+  LogContactActivityCommand,
+  LogContactActivityResult,
   MoveOpportunityStageCommand,
   MoveOpportunityStageResult,
 } from './types.js';
@@ -639,6 +642,56 @@ export class CrmCommandService {
     });
   }
 
+  async logContactActivity(context: DatabaseRequestContext, command: LogContactActivityCommand): Promise<LogContactActivityResult> {
+    validatePortalCommandContext(context);
+    if (command.channel !== null && !Object.hasOwn(CRM_CONVERSATION_CHANNELS, command.channel)) {
+      throw new InvalidCrmCommandError('Choose how the conversation took place');
+    }
+    const channel = command.channel as keyof typeof CRM_CONVERSATION_CHANNELS | null;
+    const input = {
+      contactId: uuid(command.contactId, 'contactId'),
+      opportunityId: uuid(command.opportunityId, 'opportunityId'),
+      channel,
+      notes: requiredText(command.notes, 'notes', 5_000),
+    };
+    const key = commandKey(command.commandKey);
+    const commandName = channel ? 'crm.logConversation' : 'crm.addNote';
+    const actorId = actorUserId(context);
+    const payloadHash = requestHash(context, commandName, input);
+    return this.dependencies.transactionRunner.run(context, async (transaction) => {
+      const repository = new CrmPgRepository(transaction);
+      const at = this.now().toISOString();
+      const receiptId = this.nextId();
+      const claim = await repository.claimCommand({
+        id: receiptId, commandName, commandKey: key, requestId: context.requestId,
+        actorUserId: actorId, payloadHash, createdAt: at,
+      });
+      if (!hashesEqual(claim.payloadHash, payloadHash)) throw new IdempotencyKeyReusedError();
+      if (!claim.inserted) {
+        if (claim.status === 'succeeded') {
+          return replayResult(claim.result, (value): value is LogContactActivityResult =>
+            isRecord(value) && value.disposition === 'applied' && typeof value.activityId === 'string');
+        }
+        throw new CommandInProgressError();
+      }
+      const contact = await repository.lockLiveContact(input.contactId);
+      if (!contact) throw new CrmEntityNotFoundError('Contact');
+      const opportunity = await repository.lockOpportunity(input.opportunityId);
+      if (!opportunity || opportunity.contactId !== input.contactId) throw new CrmEntityNotFoundError('Opportunity');
+      const activityId = this.nextId();
+      await repository.insertActivity({
+        id: activityId, contactId: input.contactId, opportunityId: input.opportunityId, taskId: null,
+        activityType: channel ? 'crm.conversation.logged' : 'crm.note.added', actorUserId: actorId, actorKind: context.actorKind,
+        subject: channel ? `Conversation logged · ${CRM_CONVERSATION_CHANNELS[channel]}` : 'Note added', body: input.notes,
+        metadata: channel ? { medium: channel } : {}, requestId: context.requestId, correlationId: this.nextId(),
+        causationId: null, occurredAt: at,
+      });
+      const result = { disposition: 'applied', activityId } as const;
+      await repository.completeCommand({ receiptId: claim.id, payloadHash, result, completedAt: at });
+      return result;
+    });
+  }
+
   /**
    * Adds an open task to an existing live contact of the current workspace (optionally on one of its opportunities),
    * with its own receipt, a 'crm.task.created' activity written under the acting user (who created it), and an outbox
@@ -671,6 +724,13 @@ export class CrmCommandService {
       if (input.opportunityId) {
         const opportunity = await repository.lockOpportunity(input.opportunityId);
         if (!opportunity || opportunity.contactId !== input.contactId) throw new CrmEntityNotFoundError('Opportunity');
+      }
+      if (input.assigneeUserId && input.assigneeUserId !== actorUserId(context)) {
+        const assignee = await transaction.query<{ active: boolean }>(
+          `SELECT app_private.can_write_workspace($1::uuid, app_private.current_workspace_id()) AS active`,
+          [input.assigneeUserId],
+        );
+        if (!assignee.rows[0]?.active) throw new InvalidCrmStateError('That team member can no longer work tasks in this workspace.');
       }
       const taskId = this.nextId();
       await repository.insertTask({

@@ -90,7 +90,7 @@ test('owner entry and return rotate the native cookie, render one brand mode and
   assert.match(board.body,/data-stage-id="12400000-0000-4000-8000-000000000004"/);
   assert.match(board.body,/draggable="true"/);
   assert.match(board.body,/action="\/portal\/crm\/opportunities\/12400000-0000-4000-8000-000000000003\/stage"/);
-  assert.match(board.body,/Move stage<\/button>/);
+  assert.match(board.body,/Move deal<\/button>/);
   assert.equal(f.calls.includes('investor-programme'),false);assert.equal(f.calls.includes('requirements'),false);
   assert.equal(f.portal.productProfile,MARTIN_HOWARD_PROPERTY_PROFILE);
   const returned=await f.request('POST','/hq/marketing/return',f.form(),{origin:ORIGIN});

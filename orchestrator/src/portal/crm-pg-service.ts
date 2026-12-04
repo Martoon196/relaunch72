@@ -45,6 +45,7 @@ import type {
   PortalJourneyBoardFilters,
   PortalJourneyBoardSnapshot,
   PortalMoveOpportunityInput,
+  PortalPipelineActivityInput,
 } from './crm-service.js';
 import { PortalCrmPageCursorError } from './crm-service.js';
 import {
@@ -127,7 +128,8 @@ function timelineKind(activityType: string): CrmTimelineItemView['kind'] {
   if (activityType === 'crm.opportunity.stage_changed') return 'stage_moved';
   if (activityType === 'crm.task.completed') return 'task_completed';
   if (activityType === 'crm.task.created') return 'task_created';
-  if (activityType === 'crm.note.created') return 'note';
+  if (activityType === 'crm.note.created' || activityType === 'crm.note.added') return 'note';
+  if (activityType === 'crm.conversation.logged' || activityType === 'crm.call.logged') return 'conversation';
   return 'other';
 }
 
@@ -182,6 +184,7 @@ function mapSnapshot(
       name: stage.name,
       position: stage.position,
       isClosed: stage.stageType !== 'open',
+      stageType: stage.stageType,
     }))),
     opportunities: Object.freeze(read.opportunities.map((opportunity) => Object.freeze({
       id: opportunity.id,
@@ -195,6 +198,7 @@ function mapSnapshot(
       ownerName: opportunity.ownerUserId ? 'Assigned workspace member' : null,
       expectedCloseDate: opportunity.expectedCloseDate,
       nextTaskAt: opportunity.nextTask?.dueAt ?? null,
+      nextTaskTitle: opportunity.nextTask?.title ?? null,
       updatedAt: opportunity.updatedAt,
       rowVersion: opportunity.rowVersion,
       moveCommandKey: nextKey(),
@@ -872,8 +876,9 @@ export interface PgPortalCrmDependencies {
   cursorSecret: string;
   principalResolver: PortalCrmPrincipalResolver;
   readService: Pick<CrmReadService, 'loadWorkspaceSnapshot'>
-    & Partial<Pick<CrmReadService, 'loadWorkspaceCommandContext'>>;
-  commandService: Pick<CrmCommandService, 'createLead' | 'moveOpportunityStage' | 'completeTask'>;
+    & Partial<Pick<CrmReadService, 'loadWorkspaceCommandContext' | 'loadContactActivity' | 'loadTaskAssignees'>>;
+  commandService: Pick<CrmCommandService, 'createLead' | 'moveOpportunityStage' | 'completeTask'>
+    & Partial<Pick<CrmCommandService, 'createTask' | 'logContactActivity'>>;
   growthReadService?: Pick<GrowthIntelligenceReadService, 'load'>;
   lead360ReadService?: Pick<Lead360ReadService, 'load'>;
   journeyBoardReadService?: Pick<JourneyBoardReadService, 'load'>;
@@ -1104,6 +1109,56 @@ export class PgPortalCrmService implements PortalCrmService {
     } catch (error) {
       return commandOutcome(error);
     }
+  }
+
+  async addPipelineActivity(identity: PortalCrmRequestIdentity, input: PortalPipelineActivityInput): Promise<PortalCrmMutationOutcome> {
+    const context = await this.context(identity);
+    if (!context) return { ok: false, kind: 'forbidden', message: 'This portal session is no longer active.' };
+    const workspace = await this.commandWorkspace(context);
+    if (!workspace.canWrite) return { ok: false, kind: 'forbidden', message: 'Your workspace role has read-only CRM access.' };
+    const { commandKey, opportunityId, contactId } = input;
+    if (!COMMAND_KEY_PATTERN.test(commandKey) || !UUID_PATTERN.test(opportunityId) || !UUID_PATTERN.test(contactId)) {
+      return { ok: false, kind: 'validation', message: 'Refresh the pipeline and try again.' };
+    }
+    const notes = input.notes.trim();
+    if (input.kind === 'task') {
+      const title = input.title.trim();
+      if (!title || title.length > 240 || notes.length > 4_000 || (input.assignee && !UUID_PATTERN.test(input.assignee))) {
+        return { ok: false, kind: 'validation', message: 'Enter a task title and keep any notes to 4,000 characters.' };
+      }
+      let dueAt: string | null = null;
+      try { dueAt = input.due ? workspaceLocalDateTime(input.due, workspace.timezone) : null; }
+      catch (error) { return { ok: false, kind: 'validation', message: error instanceof Error ? error.message : 'Use a valid due date and time.' }; }
+      try {
+        const result = await this.dependencies.commandService.createTask?.(context, {
+          commandKey, opportunityId, contactId, title, description: notes, dueAt, assigneeUserId: input.assignee || context.userId,
+        });
+        if (result) return { ok: true, disposition: result.disposition };
+      } catch (error) { return commandOutcome(error); }
+    } else {
+      if (!notes || notes.length > 5_000) {
+        return { ok: false, kind: 'validation', message: 'Enter notes of up to 5,000 characters.' };
+      }
+      try {
+        const result = await this.dependencies.commandService.logContactActivity?.(context, {
+          commandKey, opportunityId, contactId, channel: input.kind === 'conversation' ? input.channel : null, notes,
+        });
+        if (result) return { ok: true, disposition: result.disposition };
+      } catch (error) { return commandOutcome(error); }
+    }
+    return { ok: false, kind: 'unavailable', message: 'Saving this action is unavailable right now.' };
+  }
+
+  async contactActivity(identity: PortalCrmRequestIdentity, contactId: string) {
+    const context = await this.context(identity);
+    return context && this.dependencies.readService.loadContactActivity
+      ? this.dependencies.readService.loadContactActivity(context, contactId) : [];
+  }
+
+  async pipelineAssignees(identity: PortalCrmRequestIdentity) {
+    const context = await this.context(identity);
+    return context && this.dependencies.readService.loadTaskAssignees
+      ? this.dependencies.readService.loadTaskAssignees(context) : [];
   }
 }
 

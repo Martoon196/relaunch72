@@ -840,6 +840,63 @@ async function rows(
 export class CrmReadService {
   constructor(private readonly dependencies: CrmReadDependencies) {}
 
+  async loadTaskAssignees(context: DatabaseRequestContext) {
+    validateDatabaseContext(context);
+    return this.dependencies.transactionRunner.run(context, async (transaction) => {
+      const members = await rows(transaction, `/* crm.read.task-assignees */
+        SELECT user_id, display_name FROM app_private.ghq_staff_members()
+        WHERE status = 'active' AND role IN ('owner', 'admin', 'marketer', 'sales')
+          AND user_id <> app_private.current_user_id()`);
+      return members.map(member => ({ id: uuid(member.user_id, 'assignee.id'), name: text(member.display_name, 'assignee.name') }));
+    });
+  }
+
+  async loadContactActivity(context: DatabaseRequestContext, contactId: string) {
+    validateDatabaseContext(context);
+    if (context.actorKind !== 'user' || !context.userId) {
+      throw new CrmReadDataError('CRM contact activity requires an authenticated user context');
+    }
+    return this.dependencies.transactionRunner.run(context, async (transaction) => {
+      const history = await rows(transaction, `/* crm.read.contact-activity */
+        WITH roster AS MATERIALIZED (SELECT user_id, display_name FROM app_private.ghq_staff_members()),
+        events AS (
+          SELECT a.id, CASE WHEN a.activity_type = 'crm.task.created' THEN concat('Task added · ', t.title) ELSE a.subject END AS subject,
+                 coalesce(a.body, msg.body) AS body, a.occurred_at,
+                 coalesce(actor.display_name, a.metadata->>'actorName') AS actor_name,
+                 assignee.display_name AS assignee_name, msg.channel, msg.status, msg.direction
+          FROM app.activities a
+          LEFT JOIN roster actor ON actor.user_id = a.actor_user_id
+          LEFT JOIN app.tasks t ON t.workspace_id = a.workspace_id AND t.id = a.task_id
+          LEFT JOIN roster assignee ON assignee.user_id = t.assignee_user_id
+          LEFT JOIN app_private.ghq_messages($1::uuid) msg ON msg.activity_id = a.id
+          WHERE a.workspace_id = app_private.current_workspace_id() AND a.contact_id = $1::uuid
+            AND a.activity_type IN ('crm.conversation.logged', 'crm.note.added', 'crm.note.created', 'crm.call.logged',
+                                    'crm.task.created', 'crm.task.completed', 'crm.message.queued', 'crm.message.received')
+          UNION ALL
+          SELECT m.id, CASE WHEN m.channel = 'email' THEN 'Email' ELSE upper(m.channel) END,
+                 v.body_text, coalesce(d.accepted_at, d.queued_at, m.occurred_at), actor.display_name,
+                 NULL, m.channel, coalesce(d.status, m.lifecycle), m.direction
+          FROM app.messages m
+          LEFT JOIN app.message_deliveries d ON d.workspace_id = m.workspace_id AND d.message_id = m.id
+          JOIN app.message_versions v ON v.workspace_id = m.workspace_id AND v.id = coalesce(d.message_version_id, m.current_version_id)
+          LEFT JOIN roster actor ON actor.user_id = coalesce(d.created_by_user_id, m.created_by_user_id)
+          WHERE m.workspace_id = app_private.current_workspace_id() AND m.contact_id = $1::uuid AND m.environment = 'live'
+        )
+        SELECT subject, body, occurred_at, actor_name, assignee_name, channel, status, direction
+        FROM events ORDER BY occurred_at DESC, id DESC LIMIT 50`, [contactId]);
+      return history.map(entry => ({
+        subject: text(entry.subject, 'activity.subject'),
+        notes: nullableText(entry.body, 'activity.body'),
+        at: timestamp(entry.occurred_at, 'activity.occurredAt'),
+        actorName: nullableText(entry.actor_name, 'activity.actorName'),
+        assigneeName: nullableText(entry.assignee_name, 'activity.assigneeName'),
+        channel: nullableText(entry.channel, 'activity.channel'),
+        status: nullableText(entry.status, 'activity.status'),
+        direction: nullableText(entry.direction, 'activity.direction'),
+      }));
+    });
+  }
+
   async loadWorkspaceCommandContext(context: DatabaseRequestContext): Promise<CrmWorkspaceRead> {
     validateDatabaseContext(context);
     if (context.actorKind !== 'user' || !context.userId) {
