@@ -258,7 +258,10 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
 
   try {
     if (method === 'POST') {
-      if(isNativeMediaRoute(rest)&&!native)throw new SeoBlogError(404,'That video page is unavailable.');
+      if(isNativeMediaRoute(rest)){
+        if(!native)throw new SeoBlogError(404,'That video page is unavailable.');
+        await engine.getBrand(actor,native.workspace);
+      }
       const origin = req.headers.origin;
       const host = req.headers.host;
       if ((origin && host && new URL(origin).host !== host) || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) {
@@ -315,6 +318,7 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
     if (method !== 'GET' && method !== 'HEAD') throw new SeoBlogError(405, 'Use the controls on the page.');
     if(path===`${SEO_BLOG_BASE}/media-cut-editor.js`){
       if(!pilot)throw new SeoBlogError(404,'That video page is unavailable.');
+      await engine.getBrand(actor,pilot.workspace);
       return send(res,200,method==='HEAD'?'':MEDIA_CUT_EDITOR_SCRIPT,'text/javascript; charset=utf-8');
     }
 

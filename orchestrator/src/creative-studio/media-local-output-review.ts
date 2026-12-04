@@ -22,7 +22,7 @@ export class PgLocalOutputReviewOwner {
    throw new SeoBlogError(403,'A signed-in workspace owner is required');
   try{
    return await withTransaction(this.pool,{actorKind:'user',workspaceId,userId:p.userId,
-    requestId:p.requestId,portalSessionTokenHash:this.sessionHash},async t=>
+    requestId:p.requestId,portalSessionTokenHash:this.sessionHash,portalSessionWorkspaceId:p.selectedWorkspaceId},async t=>
     (await t.query<{value:T}>('SELECT app_private.creative_media_local_output_review($1,$2,$3,$4) AS value',
       [workspaceId,this.sessionHash,action,JSON.stringify(payload)])).rows[0]!.value);
   }catch(e){

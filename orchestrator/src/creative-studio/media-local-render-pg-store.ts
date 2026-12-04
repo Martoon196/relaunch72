@@ -62,7 +62,7 @@ export class PgLocalRenderOwner {
    throw new SeoBlogError(403,'Exact media owner session required');
   try{
    return await withTransaction(this.pool,{actorKind:'user',workspaceId,userId:p.userId,
-     requestId:p.requestId,portalSessionTokenHash:this.sessionHash},async t=>
+     requestId:p.requestId,portalSessionTokenHash:this.sessionHash,portalSessionWorkspaceId:p.selectedWorkspaceId},async t=>
      (await t.query<{value:T}>('SELECT app_private.creative_media_local_render_owner($1,$2,$3,$4) AS value',
        [workspaceId,this.sessionHash,action,JSON.stringify(body)])).rows[0]!.value);
   }catch(e){
@@ -108,7 +108,7 @@ export class PgLocalRenderOwner {
   if(p.kind!=='user'||!this.sessionHash)throw new SeoBlogError(403,'Signed-in owner required');
   const ws=checkedEditId(workspaceId),output=checkedEditId(id);
   const value=await withTransaction(this.pool,{actorKind:'user',workspaceId:ws,
-    userId:p.userId,requestId:p.requestId,portalSessionTokenHash:this.sessionHash},async t=>
+    userId:p.userId,requestId:p.requestId,portalSessionTokenHash:this.sessionHash,portalSessionWorkspaceId:p.selectedWorkspaceId},async t=>
     (await t.query<{mime:'video/mp4';raw_bytes:Buffer;sha256:string}>(
        'SELECT * FROM app_private.creative_media_local_render_bytes($1,$2,$3)',
        [ws,this.sessionHash,output])).rows[0]);

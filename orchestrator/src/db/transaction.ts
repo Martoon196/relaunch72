@@ -48,7 +48,7 @@ export async function withTransaction<T>(
       const active = await client.query<{ active: boolean }>(
         `/* database.lock-portal-session */
          SELECT ${sessionGuard}($1, $2, $3) AS active`,
-        [context.portalSessionTokenHash, context.userId, context.workspaceId],
+        [context.portalSessionTokenHash, context.userId, context.portalSessionWorkspaceId ?? context.workspaceId],
       );
       if (active.rows.length !== 1 || active.rows[0]?.active !== true) {
         throw new InactivePortalSessionError();

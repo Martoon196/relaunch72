@@ -9,7 +9,6 @@ import {nativeMediaPilotWorkspace,sendPrivateMp4} from '../src/portal/native-med
 import {workerCommandGate} from '../src/workers/creative-media/worker-gate.js';
 
 const workspace='11111111-1111-4111-8111-111111111111';
-const other='22222222-2222-4222-8222-222222222222';
 const enabled={
   CREATIVE_MEDIA:'enabled',
   RL72_MEDIA_LOCAL_RENDER_ENABLED:'true',
@@ -17,13 +16,11 @@ const enabled={
   RL72_MEDIA_PILOT_WORKSPACE_ID:workspace,
 };
 
-test('native media pilot needs an exact selected workspace and all its gates',()=>{
-  assert.equal(nativeMediaPilotWorkspace({},workspace),null);
-  assert.equal(nativeMediaPilotWorkspace(enabled,workspace),workspace);
-  assert.equal(nativeMediaPilotWorkspace(enabled,other),null);
-  assert.equal(nativeMediaPilotWorkspace(enabled,null),null);
-  assert.equal(nativeMediaPilotWorkspace({...enabled,RL72_MEDIA_PILOT_WORKSPACE_ID:'*'},workspace),null);
-  assert.equal(nativeMediaPilotWorkspace({...enabled,RL72_MEDIA_RETENTION_ENABLED:'false'},workspace),null);
+test('native media pilot requires one configured workspace and all its gates',()=>{
+  assert.equal(nativeMediaPilotWorkspace({}),null);
+  assert.equal(nativeMediaPilotWorkspace(enabled),workspace);
+  assert.equal(nativeMediaPilotWorkspace({...enabled,RL72_MEDIA_PILOT_WORKSPACE_ID:'*'}),null);
+  assert.equal(nativeMediaPilotWorkspace({...enabled,RL72_MEDIA_RETENTION_ENABLED:'false'}),null);
 });
 
 test('the recovery build admits only an exact contiguous pilot prefix and blocks activation on a partial ledger',()=>{

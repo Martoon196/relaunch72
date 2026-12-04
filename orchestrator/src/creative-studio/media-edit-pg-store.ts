@@ -23,7 +23,7 @@ export class PgMediaEditStore {
   if(p.kind!=='user'||!this.hash)throw new SeoBlogError(403,'Sign in as the editing workspace owner');
   try{
    return await withTransaction(this.pool,{actorKind:'user',workspaceId,userId:p.userId,
-     requestId:p.requestId,portalSessionTokenHash:this.hash},async t=>
+     requestId:p.requestId,portalSessionTokenHash:this.hash,portalSessionWorkspaceId:p.selectedWorkspaceId},async t=>
       (await t.query<{value:T}>('SELECT app_private.creative_media_edit_command($1,$2,$3,$4) AS value',
        [workspaceId,this.hash,action,JSON.stringify(payload)])).rows[0]!.value);
   }catch(error){

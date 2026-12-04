@@ -23,11 +23,10 @@ const writes=['sources','edits','local-renders','local-outputs/review','erase'] 
 const assetRoute=/^creative\/(sources|local-outputs)\/([0-9a-f-]{36})\/(stream|download)$/u;
 const scope=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu;
 
-export function nativeMediaPilotWorkspace(env:NodeJS.ProcessEnv,sessionWorkspace:string|null):string|null {
+export function nativeMediaPilotWorkspace(env:NodeJS.ProcessEnv):string|null {
   const workspace=env.RL72_MEDIA_PILOT_WORKSPACE_ID?.trim().toLowerCase();
   if(env.CREATIVE_MEDIA!=='enabled'||env.RL72_MEDIA_LOCAL_RENDER_ENABLED!=='true'
-    ||env.RL72_MEDIA_RETENTION_ENABLED!=='true'||!workspace||!scope.test(workspace)
-    ||workspace!==sessionWorkspace?.toLowerCase())return null;
+    ||env.RL72_MEDIA_RETENTION_ENABLED!=='true'||!workspace||!scope.test(workspace))return null;
   return workspace;
 }
 export function isNativeMediaRoute(rest:string):boolean {
@@ -172,8 +171,8 @@ export class NativeMediaPilot {
 }
 
 export function createNativeMediaPilot(pool:Pool,identity:PortalSessionIdentity,requestId:string,env:NodeJS.ProcessEnv):NativeMediaPilot|null {
-  const workspace=nativeMediaPilotWorkspace(env,identity.workspaceId);
+  const workspace=nativeMediaPilotWorkspace(env);
   if(!workspace)return null;
-  const principal={kind:'user' as const,userId:identity.userId,sessionToken:identity.sessionToken,requestId,selectedWorkspaceId:workspace};
+  const principal={kind:'user' as const,userId:identity.userId,sessionToken:identity.sessionToken,requestId,selectedWorkspaceId:identity.workspaceId};
   return new NativeMediaPilot(workspace,pool,principal,env);
 }

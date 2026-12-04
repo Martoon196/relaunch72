@@ -7,6 +7,8 @@ export interface DatabaseRequestContext {
   requestId: string;
   /** Exact opaque portal token hash, revalidated in the domain transaction. */
   portalSessionTokenHash?: Buffer;
+  /** Workspace recorded by sign-in when a command targets another managed brand. */
+  portalSessionWorkspaceId?: string;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -38,6 +40,10 @@ export function validateDatabaseContext(context: DatabaseRequestContext): void {
   }
   if (context.portalSessionTokenHash !== undefined && context.actorKind !== 'user') {
     throw new Error('Only a user database context may carry a portal session hash');
+  }
+  if (context.portalSessionWorkspaceId !== undefined
+      && (!context.portalSessionTokenHash || !UUID_PATTERN.test(context.portalSessionWorkspaceId))) {
+    throw new Error('A portal session workspace must be a UUID accompanied by a portal session hash');
   }
 }
 

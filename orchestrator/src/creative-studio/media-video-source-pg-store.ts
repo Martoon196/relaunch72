@@ -37,7 +37,7 @@ export class PgCreativeVideoSources {
     const p=this.principal;
     if(p.kind!=='user'||!this.sessionHash)throw new SeoBlogError(403,'Signed-in video source owner required');
     try{return await withTransaction(this.pool,{actorKind:'user',workspaceId,userId:p.userId,requestId:p.requestId,
-      portalSessionTokenHash:this.sessionHash},async(t)=>{
+      portalSessionTokenHash:this.sessionHash,portalSessionWorkspaceId:p.selectedWorkspaceId},async(t)=>{
       const r=await t.query<{v:T}>('SELECT app_private.creative_media_video_source_command($1,$2,$3,$4,$5,$6) AS v',
         [workspaceId,this.sessionHash,action,commandId,JSON.stringify(meta),bytes]);
       return r.rows[0]!.v;
@@ -57,7 +57,7 @@ export class PgCreativeVideoSources {
     if(p.kind!=='user'||!this.sessionHash)throw new SeoBlogError(403,'Signed-in source owner required');
     try{
       return await withTransaction(this.pool,{actorKind:'user',workspaceId,userId:p.userId,
-        requestId:p.requestId,portalSessionTokenHash:this.sessionHash},async(t)=>{
+        requestId:p.requestId,portalSessionTokenHash:this.sessionHash,portalSessionWorkspaceId:p.selectedWorkspaceId},async(t)=>{
         const row=(await t.query<{mime:'video/mp4'|'video/webm';bytes:Buffer;sha256:string}>(
           'SELECT * FROM app_private.creative_media_video_source_bytes($1,$2,$3)',
           [workspaceId,this.sessionHash,sourceId])).rows[0];
