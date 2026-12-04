@@ -1,4 +1,3 @@
-import {spawn,type ChildProcess} from 'node:child_process';
 import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
 import {fileURLToPath} from 'node:url';
 import {assertExpectedDatabaseInstallation} from '../db/installation-identity.js';
@@ -20,7 +19,6 @@ const profile={
     storyTitle:'Make, plan and review campaigns',storyBody:'Draft content and produce private videos in one workspace.'},
 };
 const allowedPortalRoutes=new Set(['/portal/login','/portal/logout','/portal/appearance.js']);
-const renderChild=fileURLToPath(new URL('../workers/creative-media/cli.ts',import.meta.url));
 
 function reply(res:ServerResponse,status:number,message:string):void {
   res.writeHead(status,{'content-type':'text/plain; charset=utf-8','cache-control':'no-store',
@@ -106,26 +104,9 @@ export async function startMarketing(env:NodeJS.ProcessEnv):Promise<void> {
       directClientAddress:req=>req.socket.remoteAddress,
     }),
   };
-  let worker:ChildProcess|undefined;
   let closing=false;
-  // Only the render worker, using its own least-privilege pool. Credentials for
-  // the installer, sign-in, billing and external providers are absent here.
-  if(production){
-    const {
-      NODE_ENV,DATABASE_SSL_MODE,DATABASE_WORKER_URL,CREATIVE_MEDIA,RL72_MEDIA_WORKER_ENABLED,
-      RL72_MEDIA_LOCAL_RENDER_ENABLED,RL72_MEDIA_DISPATCH_ENABLED,RL72_MEDIA_SERVICE_ENABLED,
-      RL72_MEDIA_RETENTION_ENABLED,RL72_MEDIA_PILOT_WORKSPACE_ID,
-    }=scoped;
-    worker=spawn(process.execPath,['--import','tsx',renderChild,'serve'],{
-      shell:false,stdio:'inherit',env:{PATH:env.PATH,NODE_ENV,DATABASE_SSL_MODE,DATABASE_WORKER_URL,
-        CREATIVE_MEDIA,RL72_MEDIA_WORKER_ENABLED,RL72_MEDIA_LOCAL_RENDER_ENABLED,RL72_MEDIA_DISPATCH_ENABLED,
-        RL72_MEDIA_SERVICE_ENABLED,RL72_MEDIA_RETENTION_ENABLED,RL72_MEDIA_PILOT_WORKSPACE_ID},
-    });
-    worker.on('error',()=>{if(!closing){console.error('Marketing render worker could not start');close(1);}});
-    worker.on('exit',()=>{if(!closing){console.error('Marketing render worker stopped');close(1);}});
-  }
   const handler=createMarketingHandler(deps,origin,async()=>{
-    if(closing||production&&(!worker?.pid||worker.exitCode!==null||worker.signalCode!==null))return false;
+    if(closing)return false;
     await assertExpectedDatabaseInstallation(readyPool,MARKETING_INSTALLATION);
     return true;
   });
@@ -136,7 +117,6 @@ export async function startMarketing(env:NodeJS.ProcessEnv):Promise<void> {
   function close(code:number):void {
     if(closing)return;
     closing=true;
-    worker?.kill('SIGTERM');
     server.close(()=>void Promise.allSettled([platform.close(),readyPool.end()]).then(()=>{process.exitCode=code;}));
     server.closeIdleConnections();
   }
@@ -149,5 +129,6 @@ export async function startMarketing(env:NodeJS.ProcessEnv):Promise<void> {
 if(process.argv[1]===fileURLToPath(import.meta.url)){
   delete process.env.RL72_MARKETING_PROVISION_DATABASE_URL;
   delete process.env.RL72_MARKETING_FIRST_PASSWORD;
+  delete process.env.RL72_MARKETING_WORKER_KEY;
   startMarketing(process.env).catch(()=>{console.error('RL72 Marketing could not start');process.exitCode=1;});
 }

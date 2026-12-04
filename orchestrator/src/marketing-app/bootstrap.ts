@@ -7,7 +7,7 @@ import {PRIVATE_MEDIA_PILOT_MIGRATIONS} from '../db/native-media-pilot-schema.js
 import {hashPassword} from '../portal/accounts.js';
 import {
   MARKETING_DATABASE,MARKETING_INSTALLATION,MARKETING_ORGANIZATION,MARKETING_OWNER,MARKETING_WORKSPACE,
-  marketingRoleKey,marketingRolePassword,marketingRoles,
+  MARKETING_WORKER_ROLE,marketingRoleKey,marketingRolePassword,marketingRoles,marketingWorkerKey,
 } from './config.js';
 
 /** Runs only as a one-off installer on the dedicated database, before the web process. */
@@ -19,6 +19,8 @@ export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
     ||(env.NODE_ENV!=='production'&&!['127.0.0.1','localhost'].includes(url.hostname)))
     throw new Error('Marketing installer requires the dedicated database');
   const key=marketingRoleKey(env);
+  const workerKey=marketingWorkerKey(env);
+  if(key===workerKey)throw new Error('Marketing web and render credentials must differ');
   const email=env.RL72_MARKETING_OWNER_EMAIL?.trim().toLowerCase();
   if(!email||email.length>320||!/^\S+@\S+\.\S+$/u.test(email))throw new Error('Marketing owner email is missing or invalid');
   const pool=new pg.Pool({connectionString:url.toString(),max:2});
@@ -59,8 +61,11 @@ export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
       for(const role of Object.values(marketingRoles)){
         await keeper.query(`ALTER ROLE ${pg.escapeIdentifier(role)} LOGIN PASSWORD ${pg.escapeLiteral(marketingRolePassword(key,role))}`);
       }
+      await keeper.query(`ALTER ROLE ${pg.escapeIdentifier(MARKETING_WORKER_ROLE)} LOGIN PASSWORD ${pg.escapeLiteral(marketingRolePassword(workerKey,MARKETING_WORKER_ROLE))}`);
       await keeper.query('BEGIN');
       try{
+        await keeper.query('SET LOCAL ROLE r72_security_definer');
+        await keeper.query('GRANT EXECUTE ON FUNCTION app_private.runtime_database_installation_id() TO r72_worker');
         await keeper.query('SET LOCAL ROLE r72_owner');
         await keeper.query('UPDATE app_private.database_installation_identity SET installation_id=$1',[MARKETING_INSTALLATION]);
         const owner=(await keeper.query<{email:string}>('SELECT email::text FROM app.users WHERE id=$1',[MARKETING_OWNER])).rows[0];

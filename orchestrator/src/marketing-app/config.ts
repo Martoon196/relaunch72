@@ -12,8 +12,9 @@ export const marketingRoles={
   DATABASE_ABUSE_COMMAND_URL:'r72_abuse_command',
   DATABASE_CRM_COMMAND_URL:'r72_crm_command',
   DATABASE_CONTENT_COMMAND_URL:'r72_content_command',
-  DATABASE_WORKER_URL:'r72_worker',
 } as const;
+
+export const MARKETING_WORKER_ROLE='r72_worker';
 
 export function marketingRoleKey(env:NodeJS.ProcessEnv):string {
   const key=env.RL72_MARKETING_DB_ROLE_KEY;
@@ -25,7 +26,13 @@ export function marketingRolePassword(key:string,role:string):string {
   return createHmac('sha256',key).update(`rl72-marketing/database-role/v1/${role}`).digest('base64url');
 }
 
-export function marketingRuntimeEnv(env:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
+export function marketingWorkerKey(env:NodeJS.ProcessEnv):string {
+  const key=env.RL72_MARKETING_WORKER_KEY;
+  if(!key||key.length<32)throw new Error('Marketing worker credential seed is missing');
+  return key;
+}
+
+function databaseUrl(env:NodeJS.ProcessEnv,role:string,key:string):string {
   const production=env.NODE_ENV==='production';
   const host=env.RL72_MARKETING_DB_HOST?.trim();
   const port=env.RL72_MARKETING_DB_PORT?.trim()||'5432';
@@ -34,6 +41,14 @@ export function marketingRuntimeEnv(env:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
     throw new Error('Marketing database network address is invalid');
   if(!production&&host!=='localhost'&&host!=='127.0.0.1')
     throw new Error('Local Marketing must use a localhost database');
+  const url=new URL(`postgresql://${host}:${port}/${MARKETING_DATABASE}`);
+  url.username=role;
+  url.password=marketingRolePassword(key,role);
+  return url.toString();
+}
+
+export function marketingRuntimeEnv(env:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
+  const production=env.NODE_ENV==='production';
   const key=marketingRoleKey(env);
   const scoped:NodeJS.ProcessEnv={
     NODE_ENV:production?'production':'test',
@@ -45,14 +60,22 @@ export function marketingRuntimeEnv(env:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
     CREATIVE_STUDIO_ENABLED:'true',AFFILIATE_STUDIO:'enabled',CONTENT_AREA_PREVIEW:'enabled',
     SEO_BLOG_METHOD_PACKS:'true',SEO_BLOG_CAMPAIGN_CREATORS:'true',EMAIL_BOUNCE_HANDLING:'off',
     CREATIVE_MEDIA:'enabled',RL72_MEDIA_LOCAL_RENDER_ENABLED:'true',RL72_MEDIA_RETENTION_ENABLED:'true',
-    RL72_MEDIA_WORKER_ENABLED:'true',RL72_MEDIA_DISPATCH_ENABLED:'true',RL72_MEDIA_SERVICE_ENABLED:'true',
     RL72_MEDIA_PILOT_WORKSPACE_ID:MARKETING_WORKSPACE,
   };
   for(const [envName,role] of Object.entries(marketingRoles)){
-    const url=new URL(`postgresql://${host}:${port}/${MARKETING_DATABASE}`);
-    url.username=role;
-    url.password=marketingRolePassword(key,role);
-    scoped[envName]=url.toString();
+    scoped[envName]=databaseUrl(env,role,key);
   }
   return scoped;
+}
+
+export function marketingRenderEnv(env:NodeJS.ProcessEnv):NodeJS.ProcessEnv {
+  const production=env.NODE_ENV==='production';
+  return {
+    NODE_ENV:production?'production':'test',
+    DATABASE_SSL_MODE:production?'require':'disable',
+    DATABASE_POOL_MAX:'2',
+    DATABASE_WORKER_URL:databaseUrl(env,MARKETING_WORKER_ROLE,marketingWorkerKey(env)),
+    CREATIVE_MEDIA:'enabled',RL72_MEDIA_WORKER_ENABLED:'true',
+    RL72_MEDIA_LOCAL_RENDER_ENABLED:'true',RL72_MEDIA_DISPATCH_ENABLED:'true',
+  };
 }

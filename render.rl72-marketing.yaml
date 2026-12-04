@@ -7,7 +7,7 @@ services:
     dockerfilePath: ./Dockerfile.rl72-marketing
     dockerContext: .
     region: frankfurt
-    plan: 1c-2g
+    plan: 0.5c-512mb
     numInstances: 1
     autoDeployTrigger: "off"
     healthCheckPath: /ready
@@ -28,6 +28,8 @@ services:
           property: connectionString
       - key: RL72_MARKETING_DB_ROLE_KEY
         generateValue: true
+      - key: RL72_MARKETING_WORKER_KEY
+        generateValue: true
       - key: RL72_MARKETING_SESSION_SECRET
         generateValue: true
       - key: RL72_MARKETING_ABUSE_SECRET
@@ -36,6 +38,30 @@ services:
         sync: false
       - key: RL72_MARKETING_FIRST_PASSWORD
         sync: false
+  - type: cron
+    name: rl72-marketing-render
+    runtime: docker
+    dockerfilePath: ./Dockerfile.rl72-marketing
+    dockerContext: .
+    dockerCommand: node --import tsx orchestrator/src/marketing-app/render-batch.ts
+    region: frankfurt
+    plan: 1c-2g
+    schedule: "*/2 * * * *"
+    autoDeployTrigger: "off"
+    envVars:
+      - key: RL72_MARKETING_DB_HOST
+        fromDatabase:
+          name: rl72-marketing-db
+          property: host
+      - key: RL72_MARKETING_DB_PORT
+        fromDatabase:
+          name: rl72-marketing-db
+          property: port
+      - key: RL72_MARKETING_WORKER_KEY
+        fromService:
+          name: rl72-marketing
+          type: web
+          envVarKey: RL72_MARKETING_WORKER_KEY
 databases:
   - name: rl72-marketing-db
     databaseName: rl72_marketing
