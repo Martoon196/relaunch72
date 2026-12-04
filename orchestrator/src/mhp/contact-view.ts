@@ -27,6 +27,6 @@ export function renderMhpContactBody(view: Lead360View, marketingWorkspace = fal
     <nav class="actions" aria-label="${marketingWorkspace ? 'Contact actions' : 'Investor actions'}"><a href="/portal/crm/contacts">← All ${marketingWorkspace ? 'enquiries' : 'investors'}</a><a class="primary" href="/portal/crm/opportunities">Open pipeline</a><a href="/portal/crm/tasks">Follow-ups</a>${marketingWorkspace ? '' : '<a href="/portal/investors/email">Conversations</a>'}</nav>
     <div class="grid"><section aria-labelledby="mhp-contact-opportunities"><h2 id="mhp-contact-opportunities">Opportunities</h2>${opportunities}<a class="section-link" href="/portal/crm/opportunities">View and move opportunities →</a></section>
     <section aria-labelledby="mhp-contact-tasks"><h2 id="mhp-contact-tasks">Follow-ups</h2>${tasks}<a class="section-link" href="/portal/crm/tasks">Open follow-ups →</a></section></div>
-    ${marketingWorkspace ? '' : `<p style="margin:24px 0 0"><a href="/portal/investors?contact=${contactId}">Record this investor’s requirements →</a></p>`}
+    ${marketingWorkspace ? '' : `<p style="margin:24px 0 0"><a href="/portal/investors?contact=${contactId}">Edit investor criteria →</a></p>`}
   </article>`;
 }

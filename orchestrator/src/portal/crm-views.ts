@@ -630,7 +630,7 @@ function opportunityCard(opportunity: CrmOpportunityView, stages: readonly CrmSt
     ${date || nextTask ? `<p class="crm-card-next${overdue ? ' overdue' : ''}">${icon('calendar')}<span><strong>${nextTask ? escapeHtml(nextTask) : 'Next follow-up'}</strong>${date ? `<small>${overdue ? 'Overdue · ' : ''}${date}</small>` : ''}</span></p>` : ''}
     <div class="crm-card-actions">${canMove ? opportunityMoveForm(opportunity, stages, options, index) : ''}${workspace.canWrite && ready ? pipelineActivityForms(opportunity, options, index, workspace.timezone) : ''}</div>
     ${!workspace.canWrite ? '<p class="crm-card-note">Read-only access · stage changes are unavailable.</p>' : !ready || !validVersion(opportunity.rowVersion) ? '<p class="crm-card-note">Refresh this page before moving this opportunity.</p>' : ''}
-    ${investor || finance ? `<nav class="crm-card-links" aria-label="${person} actions">${investor ? `<a href="/portal/investors?contact=${contactId}">Edit investor details</a>` : ''}${investor && options.conversationsAvailable ? `<a href="/portal/investors/email?contact=${contactId}#compose">Compose email</a>` : ''}${finance ? `<a href="${CRM_PORTAL_ROUTES.pipeline}/${encodeURIComponent(opportunity.id)}/finance">Indicative finance</a>` : ''}</nav>` : ''}
+    ${investor || finance ? `<nav class="crm-card-links" aria-label="${person} actions">${investor ? `<a href="/portal/investors?contact=${contactId}">Investor criteria</a>` : ''}${investor && options.conversationsAvailable ? `<a href="/portal/investors/email?contact=${contactId}#compose">Compose email</a>` : ''}${finance ? `<a href="${CRM_PORTAL_ROUTES.pipeline}/${encodeURIComponent(opportunity.id)}/finance">Indicative finance</a>` : ''}</nav>` : ''}
   </article>`;
 }
 

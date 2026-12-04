@@ -6,6 +6,7 @@ import { createPgPortalCrmPrincipalResolver } from './crm-pg-service.js';
 import type { PortalCrmRequestIdentity } from './crm-service.js';
 import type { InvestorSiteSettings,PublicInvestorSite } from './investor-site.js';
 import { InvestorMailError } from '../investor-mail/contracts.js';
+import { investorCriteriaSummary, parseInvestorCriteria, type InvestorCriteria } from './investor-criteria.js';
 
 export const INVESTOR_ROUTE = '/portal/investors';
 export interface InvestorBusiness {
@@ -23,6 +24,7 @@ export interface InvestorProgramme {
 export interface InvestorRequirements {
   contactId: string; contactName: string; version: number; capital: string;
   locations: string; interests: string; timeframe: string; notes: string;
+  criteria?: InvestorCriteria | null;
 }
 export class InvestorError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -61,6 +63,7 @@ export function investorFailure(error: unknown): InvestorError {
 }
 
 export class InvestorService {
+  protected readonly mhpPublicSite: boolean = false;
   constructor(private readonly readPool: Pick<Pool, 'query' | 'connect'>,
     private readonly identityPool: Pick<Pool, 'query'>,
     private readonly commandPool: Pick<Pool, 'connect'>) {}
@@ -124,6 +127,13 @@ export class InvestorService {
   async captureSiteEnquiry(slug:string,nonce:string,name:string,address:string,message:string):Promise<void> {
     await this.identityPool.query('SELECT app_private.capture_investor_site_enquiry($1,$2,$3,$4,$5)',[slug,hash(nonce),text(name,'your name',200),email(address),text(message,'your enquiry',4000)]);
   }
+  async captureInvestorFit(slug: string, token: string, offer: string, signup?: { name: string; email: string }, criteria?: InvestorCriteria): Promise<void> {
+    const profile = criteria ? { ...investorCriteriaSummary(criteria), criteria } : null;
+    await this.identityPool.query('SELECT app_private.capture_investor_fit($1,$2,$3,$4,$5,$6,$7::jsonb)', [
+      slug, hash(token), this.mhpPublicSite, signup ? text(signup.name, 'your name', 200) : null,
+      signup ? email(signup.email) : null, offer, profile ? JSON.stringify(profile) : null,
+    ]);
+  }
   private async context(identity: PortalCrmRequestIdentity) {
     const resolved = await createPgPortalCrmPrincipalResolver(this.readPool).resolve(identity.sessionToken);
     if (!resolved) throw new InvestorError(403,'Sign in again to continue.');
@@ -134,7 +144,7 @@ export class InvestorService {
     return withTransaction(this.readPool,context,async tx => {
       const r = await tx.query(`SELECT c.id AS "contactId",c.display_name AS "contactName",COALESCE(r.row_version,0)::integer AS version,
         COALESCE(r.capital_notes,'') AS capital,COALESCE(r.locations,'') AS locations,COALESCE(r.interests,'') AS interests,
-        COALESCE(r.timeframe,'') AS timeframe,COALESCE(r.notes,'') AS notes
+        COALESCE(r.timeframe,'') AS timeframe,COALESCE(r.notes,'') AS notes,r.criteria
         FROM app.contacts c LEFT JOIN app.investor_requirements r ON r.workspace_id=c.workspace_id AND r.contact_id=c.id
         WHERE c.workspace_id=app_private.current_workspace_id() AND c.id=$1 AND c.deleted_at IS NULL`,[investorUuid(contactId)]);
       if (!r.rows[0]) throw new InvestorError(404,'Investor not found in this workspace.');
@@ -166,7 +176,15 @@ export class InvestorService {
   }
   async saveRequirements(identity: PortalCrmRequestIdentity, form: Record<string,string>): Promise<void> {
     const id = investorUuid(form.contactId ?? ''), expected = version(form.version ?? '');
-    const values = [text(form.capital,'capital available',500,true),text(form.locations,'locations',1000,true),text(form.interests,'investment interests',1000,true),text(form.timeframe,'timing',500,true),text(form.notes,'notes',4000,true)];
+    let criteria: InvestorCriteria | null = null;
+    try {
+      if (form.criteria_version === '1') criteria = parseInvestorCriteria(name => form[name] ?? '');
+    } catch (error) {
+      throw new InvestorError(400, error instanceof Error ? error.message : 'Check the investor criteria.');
+    }
+    const summary = criteria ? investorCriteriaSummary(criteria) : null;
+    const values = summary ? [summary.capital,summary.locations,summary.interests,summary.timeframe,summary.notes]
+      : [text(form.capital,'capital available',500,true),text(form.locations,'locations',1000,true),text(form.interests,'investment interests',1000,true),text(form.timeframe,'timing',500,true),text(form.notes,'notes',4000,true)];
     const context = await this.context(identity);
     await withTransaction(this.commandPool,context,async tx => {
       const contact = await tx.query(`SELECT id FROM app.contacts WHERE workspace_id=app_private.current_workspace_id() AND id=$1 AND deleted_at IS NULL
@@ -174,10 +192,13 @@ export class InvestorService {
       if (!contact.rows.length) throw new InvestorError(403,'Investor is unavailable for editing.');
       const old = await tx.query('SELECT row_version FROM app.investor_requirements WHERE workspace_id=app_private.current_workspace_id() AND contact_id=$1',[id]);
       if (Number(old.rows[0]?.row_version ?? 0) !== expected) throw new InvestorError(409,'These requirements changed. Refresh before saving.');
-      await tx.query(`INSERT INTO app.investor_requirements(workspace_id,contact_id,capital_notes,locations,interests,timeframe,notes)
-        VALUES(app_private.current_workspace_id(),$1,$2,$3,$4,$5,$6) ON CONFLICT(workspace_id,contact_id) DO UPDATE SET
+      await tx.query(`INSERT INTO app.investor_requirements(workspace_id,contact_id,capital_notes,locations,interests,timeframe,notes,criteria)
+        VALUES(app_private.current_workspace_id(),$1,$2,$3,$4,$5,$6,$7::jsonb) ON CONFLICT(workspace_id,contact_id) DO UPDATE SET
         capital_notes=EXCLUDED.capital_notes,locations=EXCLUDED.locations,interests=EXCLUDED.interests,timeframe=EXCLUDED.timeframe,notes=EXCLUDED.notes,
-        row_version=app.investor_requirements.row_version+1,updated_at=clock_timestamp()`,[id,...values]);
+        criteria=EXCLUDED.criteria,row_version=app.investor_requirements.row_version+1,updated_at=clock_timestamp()`,[id,...values,criteria ? JSON.stringify(criteria) : null]);
+      if (summary) await tx.query(`INSERT INTO app.activities(workspace_id,contact_id,activity_type,channel,actor_kind,actor_user_id,subject,body,request_id)
+        VALUES(app_private.current_workspace_id(),$1,'investor.criteria.saved','crm','user',app_private.current_user_id(),'Investor criteria saved',$2,$3)`,
+        [id,[summary.interests,summary.locations,summary.capital,summary.funding,summary.timeframe,summary.notes].filter(Boolean).join('\n'),context.requestId]);
     });
   }
 }

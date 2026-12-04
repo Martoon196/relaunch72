@@ -863,7 +863,8 @@ export class CrmReadService {
           SELECT a.id, CASE WHEN a.activity_type = 'crm.task.created' THEN concat('Task added · ', t.title) ELSE a.subject END AS subject,
                  coalesce(a.body, msg.body) AS body, a.occurred_at,
                  coalesce(actor.display_name, a.metadata->>'actorName') AS actor_name,
-                 assignee.display_name AS assignee_name, msg.channel, msg.status, msg.direction
+                 assignee.display_name AS assignee_name, msg.channel, msg.status,
+                 CASE WHEN a.activity_type IN ('investor.site.enquiry','investor.criteria.submitted') THEN 'inbound' ELSE msg.direction END AS direction
           FROM app.activities a
           LEFT JOIN roster actor ON actor.user_id = a.actor_user_id
           LEFT JOIN app.tasks t ON t.workspace_id = a.workspace_id AND t.id = a.task_id
@@ -871,7 +872,8 @@ export class CrmReadService {
           LEFT JOIN app_private.ghq_messages($1::uuid) msg ON msg.activity_id = a.id
           WHERE a.workspace_id = app_private.current_workspace_id() AND a.contact_id = $1::uuid
             AND a.activity_type IN ('crm.conversation.logged', 'crm.note.added', 'crm.note.created', 'crm.call.logged',
-                                    'crm.task.created', 'crm.task.completed', 'crm.message.queued', 'crm.message.received')
+                                    'crm.task.created', 'crm.task.completed', 'crm.message.queued', 'crm.message.received',
+                                    'investor.site.enquiry', 'investor.criteria.submitted', 'investor.criteria.saved')
           UNION ALL
           SELECT m.id, CASE WHEN m.channel = 'email' THEN 'Email' ELSE upper(m.channel) END,
                  v.body_text, coalesce(d.accepted_at, d.queued_at, m.occurred_at), actor.display_name,

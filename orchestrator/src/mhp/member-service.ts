@@ -88,6 +88,7 @@ export class PgMhpMemberService {
 
 /** Reuse the existing Investor workflow, with MHP-scoped programme/public-site commands. */
 export class MhpInvestorService extends InvestorService {
+  protected override readonly mhpPublicSite = true;
   constructor(private readonly mhpReadPool: Pick<Pool, 'query' | 'connect'>,
     private readonly mhpIdentityPool: Pick<Pool, 'query'>,
     commandPool: Pick<Pool, 'connect'>) {

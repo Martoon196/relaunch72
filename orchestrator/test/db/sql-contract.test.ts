@@ -777,6 +777,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     { filename: AFFILIATE_MIGRATION, version: 158 },
     { filename: MHP_BOOK_CRM_MIGRATION, version: 159 },
     { filename: GROUP_HQ_STAFF_MIGRATION, version: 160 },
+    { filename: '0161_investor_criteria_forms.sql', version: 161 },
   ]);
   const sources = [
     (await readFile(migration7Url, 'utf8')).replace(/\r\n?/g, '\n'),
@@ -933,6 +934,7 @@ test('bundled migration discovery orders and checksums through source refresh re
     (await readFile(migration158Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration159Url, 'utf8')).replace(/\r\n?/g, '\n'),
     (await readFile(migration160Url, 'utf8')).replace(/\r\n?/g, '\n'),
+    (await readFile(new URL('../../src/db/migrations/0161_investor_criteria_forms.sql', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n'),
   ];
   // A source list shorter than the discovered tail would hash `undefined` and
   // pass nothing; make the pairing itself an assertion.

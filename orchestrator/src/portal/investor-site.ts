@@ -2,6 +2,8 @@ import { createHmac,randomBytes,timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage,ServerResponse } from 'node:http';
 import { escapeHtml as e } from './ui.js';
 import type { InvestorService } from './investor-service.js';
+import { INVESTOR_CRITERIA_STYLE, investorCriteriaFields, parseInvestorCriteria } from './investor-criteria.js';
+import { investorDealFilterGuide } from './investor-deal-filter.js';
 export interface InvestorSiteSettings {
   slug:string;headline:string;introduction:string;locations:string;contact_email:string;privacy_url:string;
   requested_domain:string;published:boolean;row_version:number;
@@ -9,14 +11,15 @@ export interface InvestorSiteSettings {
 export interface PublicInvestorSite {slug:string;headline:string;introduction:string;locations:string;contactEmail:string;privacyUrl:string;brandName:string;accentColor:string}
 export const INVESTOR_SITES_ROUTE='/investor-sites';
 /** Presentation only: public site/capture remain the authority for this slug. */
-export function investorEmbedCode(site:InvestorSiteSettings,origin:string,offer:string):{url:string;snippet:string}|null {
+export function investorEmbedCode(site:InvestorSiteSettings,origin:string,offer:string,dealFilter=false):{url:string;snippet:string}|null {
   if(!site.published||!site.privacy_url||!/^[a-z0-9][a-z0-9-]{2,59}$/.test(site.slug)
     ||offer.length<2||offer.length>100||/[\u0000-\u001f\u007f]/.test(offer))return null;
   let base:URL;try{base=new URL(origin);}catch{return null;}
   if(base.protocol!=='https:'||base.username||base.password)return null;
   const url=new URL(`${INVESTOR_SITES_ROUTE}/${encodeURIComponent(site.slug)}/embed`,base.origin);
   url.searchParams.set('offer',offer);
-  const snippet=`<iframe title="${e(offer)}" src="${e(url.toString())}" style="width:100%;max-width:560px;height:560px;border:0" loading="lazy"></iframe>`;
+  if (dealFilter) url.searchParams.set('flow','deal-filter');
+  const snippet=`<iframe title="${e(offer)}" src="${e(url.toString())}" style="width:100%;max-width:560px;height:${dealFilter ? 850 : 560}px;border:0" loading="lazy"></iframe>`;
   return {url:url.toString(),snippet};
 }
 export function siteFormToken(secret:string,slug:string,now=Date.now()):string {
@@ -45,22 +48,66 @@ export function investorLeadMagnetPage(site: PublicInvestorSite, token: string, 
   *{box-sizing:border-box}body{margin:0;background:#fff;color:#142019;font:16px/1.5 system-ui,sans-serif}.wrap{max-width:520px;margin:auto;padding:25px;border:1px solid #d9e0d8;border-radius:16px}h1{font-size:26px;line-height:1.2;margin:4px 0 10px}p{color:#526154;margin:0 0 19px}label{display:block;font-weight:650;margin:14px 0 5px}input:not([type=checkbox]){display:block;width:100%;padding:12px;border:1px solid #bac5b8;border-radius:8px;font:inherit}.check{display:flex;align-items:flex-start;gap:9px;font-weight:400}.check input{margin-top:6px}.hp{position:absolute;left:-9999px}button{width:100%;margin-top:15px;padding:13px;border:0;border-radius:9px;background:${color};color:#fff;font:700 16px system-ui;cursor:pointer}a{color:inherit;text-decoration:underline}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #e8a33d;outline-offset:2px}
   </style></head><body><main class="wrap"><p>${e(site.brandName)}</p>${received ? `<h1 role="status">Request received.</h1><p>${e(site.brandName)} will follow up with you about ${e(offer)}.</p>` : `<h1>${e(offer)}</h1><p>Leave your details and ${e(site.brandName)} will follow up about this resource.</p><form method="post" action="${e(action)}"><input type="hidden" name="token" value="${e(token)}"><label class="hp" aria-hidden="true">Leave empty<input name="website" tabindex="-1" autocomplete="off"></label><label for="lead-name">Your name</label><input id="lead-name" name="name" autocomplete="name" maxlength="200" required><label for="lead-email">Email address</label><input id="lead-email" name="email" type="email" autocomplete="email" maxlength="254" required><label class="check"><input type="checkbox" name="contactRequest" value="yes" required><span>Please contact me about this request. I have read the <a href="${e(site.privacyUrl)}" target="_blank" rel="noopener noreferrer">privacy notice</a>.</span></label><button type="submit">Request this resource</button></form>`}</main></body></html>`;
 }
+
+function dealFilterPage(site: PublicInvestorSite, token: string, offer: string, step: 'signup' | 'criteria' | 'done', error = '', attempt?: URLSearchParams): string {
+  const action = `${INVESTOR_SITES_ROUTE}/${encodeURIComponent(site.slug)}/embed?offer=${encodeURIComponent(offer)}&flow=deal-filter`;
+  const guide = `<a class="fit-guide" href="${e(`${action}&guide=1`)}" target="_blank" rel="noopener noreferrer">Open the printable ${e(offer)} ↗</a>`;
+  const hidden = `<input type="hidden" name="token" value="${e(token)}"><label class="hp" aria-hidden="true">Leave empty<input name="website" tabindex="-1" autocomplete="off"></label>`;
+  const brand = e(site.brandName);
+  const privacy = `<a href="${e(site.privacyUrl)}" target="_blank" rel="noopener noreferrer">privacy notice</a>`;
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${e(offer)} · ${brand}</title><style>
+    *{box-sizing:border-box}body{margin:0;background:#f5f1e8;color:#1c303c;font:16px/1.5 system-ui,sans-serif}.fit{width:min(calc(100% - 24px),570px);margin:16px auto;padding:clamp(18px,4vw,30px);background:#fff;border-top:7px solid #a55636;border-radius:12px}.brand{color:#7d412c;font-weight:750}h1{font:700 clamp(29px,6vw,44px)/1.05 Georgia,serif;margin:.35em 0}h2{font:700 25px/1.2 Georgia,serif}.iv-field{display:grid;gap:4px;font-weight:650;margin:12px 0}.iv-field :is(input,textarea,select){width:100%;min-width:0;border:1px solid #adb7b4;border-radius:7px;background:#fff;color:#1c303c;padding:10px;font:inherit;font-weight:400}.check{display:flex;align-items:flex-start;gap:8px;margin:14px 0}.check input{width:16px;height:16px;flex:none;margin:4px 0}.hp{position:absolute;left:-9999px}button,.fit-guide{display:inline-block;border:0;border-radius:8px;background:#203946;color:#fff;padding:10px 14px;font:700 1rem system-ui;text-align:center;text-decoration:none;min-height:44px;cursor:pointer}.fit-guide{background:#f2e3d8;color:#703c29}.error{padding:8px 12px;background:#fce8df;border-radius:8px;color:#833217}.fit hr{border:0;border-top:1px solid #e9e4db;margin:22px 0}.fit :focus-visible{outline:3px solid #a55636;outline-offset:2px}${INVESTOR_CRITERIA_STYLE}
+    </style><main class="fit"><div class="brand">${brand}</div>${error ? `<p class="error" role="alert">${e(error)}</p>` : ''}${step === 'signup'
+      ? `<h1>Get the ${e(offer)}</h1><p>Use the checklist, worked example and viewing worksheet to decide whether a property is worth a closer look.</p><form method="post" action="${e(action)}">${hidden}<label class="iv-field">Name<input name="name" autocomplete="name" maxlength="200" required></label><label class="iv-field">Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label><label class="check"><input type="checkbox" name="contactRequest" value="yes" required><span>${brand} can contact me about this guide. I’ve read the ${privacy}.</span></label><button type="submit">Get the guide</button></form>`
+      : step === 'done' ? `<h1>Thanks. We’ve got your criteria.</h1><p>${brand} can use your brief to look for suitable opportunities.</p>${guide}`
+      : `<h1>Your guide is ready</h1>${guide}<hr><h2>Want matching deals?</h2><p>Tell us what fits and we’ll use your criteria when reviewing opportunities.</p><form method="post" action="${e(action)}">${hidden}<input type="hidden" name="step" value="criteria">${investorCriteriaFields(undefined, attempt)}<label class="check"><input type="checkbox" name="dealUpdates" value="yes" required${attempt?.get('dealUpdates') === 'yes' ? ' checked' : ''}><span>Send me matching deals from ${brand}. I’ve read the ${privacy}.</span></label><button type="submit">Save my criteria</button></form>`}</main></html>`;
+}
+
 export async function handleInvestorPublicSite(req:IncomingMessage,res:ServerResponse,service:InvestorService,secret:string):Promise<void> {
   const url=new URL(req.url??'/','http://localhost'),path=url.pathname,embedded=path.endsWith('/embed');
   const slug=path.slice(INVESTOR_SITES_ROUTE.length+1,embedded? -'/embed'.length : undefined);
   const offer=(url.searchParams.get('offer')??'Your property guide').trim();
+  const dealFilter = embedded && url.searchParams.get('flow') === 'deal-filter';
   const respond=(status:number,body:string)=>{res.writeHead(status,{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff','content-security-policy':`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'${embedded?'':"; frame-ancestors 'none'"}`});res.end(body);};
   if(!/^[a-z0-9][a-z0-9-]{2,59}$/.test(slug)){respond(404,'Website unavailable.');return;}
   if(embedded&&(offer.length<2||offer.length>100||/[\u0000-\u001f\u007f]/.test(offer))){respond(400,'Use a shorter resource name.');return;}
   try {
     const site=await service.publicSite(slug);if(!site){respond(404,'Website unavailable.');return;}
     if(embedded&&!site.privacyUrl){respond(404,'Website unavailable.');return;}
+    if (dealFilter && req.method === 'GET') {
+      respond(200, url.searchParams.get('guide') === '1' ? investorDealFilterGuide(site.brandName, offer) : dealFilterPage(site, siteFormToken(secret, slug), offer, 'signup'));
+      return;
+    }
     if(req.method==='GET'){respond(200,embedded?investorLeadMagnetPage(site,siteFormToken(secret,slug),offer):investorSitePage(site,siteFormToken(secret,slug)));return;}
     if(req.method!=='POST'){respond(405,'Method unavailable.');return;}
     if(!String(req.headers['content-type']??'').startsWith('application/x-www-form-urlencoded')){respond(415,'Use the enquiry form.');return;}
     const chunks:Buffer[]=[];let size=0;for await(const part of req){size+=part.length;if(size>20_000){respond(413,'Enquiry is too long.');return;}chunks.push(Buffer.from(part));}
     const fields=new URLSearchParams(Buffer.concat(chunks).toString('utf8')),token=fields.get('token')??'';
-    if(fields.get('website')||fields.get('contactRequest')!=='yes'||!validSiteFormToken(secret,slug,token)){respond(400,'Please refresh the page and use the enquiry form.');return;}
+    if(fields.get('website')||!validSiteFormToken(secret,slug,token)){respond(400,'Please refresh the page and use the enquiry form.');return;}
+    if (dealFilter && fields.get('step') === 'criteria') {
+      let criteria;
+      try {
+        if (fields.get('dealUpdates') !== 'yes') throw new Error('Confirm you’d like to receive matching deals.');
+        criteria = parseInvestorCriteria(name => fields.get(name) ?? '');
+      } catch (error) {
+        respond(400, dealFilterPage(site, token, offer, 'criteria', error instanceof Error ? error.message : 'Check your criteria.', fields));
+        return;
+      }
+      await service.captureInvestorFit(slug, token, offer, undefined, criteria);
+      respond(200, dealFilterPage(site, '', offer, 'done'));
+      return;
+    }
+    if(fields.get('contactRequest')!=='yes'){respond(400,'Please confirm your contact request.');return;}
+    if (dealFilter) {
+      const name = (fields.get('name') ?? '').trim(), email = (fields.get('email') ?? '').trim();
+      if (!name || name.length > 200 || email.length > 254 || !/^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(email)) {
+        respond(400, dealFilterPage(site, token, offer, 'signup', 'Enter your name and a valid email address.'));
+        return;
+      }
+      await service.captureInvestorFit(slug, token, offer, { name, email });
+      respond(200, dealFilterPage(site, token, offer, 'criteria'));
+      return;
+    }
     await service.captureSiteEnquiry(slug,token,fields.get('name')??'',fields.get('email')??'',embedded?`Requested lead magnet: ${offer}`:fields.get('message')??'');
     respond(200,embedded?investorLeadMagnetPage(site,'',offer,true):investorSitePage(site,'',false,true));
   }catch{respond(503,'Your enquiry could not be confirmed. Please try again later.');}

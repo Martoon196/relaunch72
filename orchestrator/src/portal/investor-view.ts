@@ -4,6 +4,7 @@ import { MARTIN_HOWARD_PROPERTY_PROFILE, RELAUNCH72_PRODUCT_PROFILE, type Portal
 import type { CrmWorkspaceSnapshot } from './crm-views.js';
 import { INVESTOR_DASHBOARD_STYLE, investorDashboard } from './investor-dashboard.js';
 import { investorEmbedCode, type InvestorSiteSettings } from './investor-site.js';
+import { INVESTOR_CRITERIA_STYLE, investorCriteriaFields, investorCriteriaSummary } from './investor-criteria.js';
 import type { InvestorMailView } from './investor-mail-service.js';
 import { investorMailSettings } from './investor-mail-view.js';
 import { INVESTOR_ROUTE as route, INVESTOR_TEMPLATES, investorCommandKey, renderInvestorTemplate, type InvestorProgramme, type InvestorBusiness, type InvestorRequirements } from './investor-service.js';
@@ -70,7 +71,9 @@ export function investorPage(input: {programme: InvestorProgramme; csrf:string; 
     if (!hasForms) body+='<section class="iv-card"><h2>Forms unavailable</h2><p>Your current membership does not include an enquiry site.</p><a href="/app/account">View your membership</a></section>';
     else {
       const s=input.site, offer=input.offer??'Your property guide';
-      const embed=s&&!current.features?.readOnly?investorEmbedCode(s,input.siteOrigin??(mhp?'https://app.martinhowardproperty.co.uk':''),offer):null;
+      const origin=input.siteOrigin??(mhp?'https://app.martinhowardproperty.co.uk':'');
+      const embed=s&&!current.features?.readOnly?investorEmbedCode(s,origin,offer):null;
+      const dealFilter=s&&embed?investorEmbedCode(s,origin,offer,true):null;
       body+=`<section class="iv-card" id="iv-form-builder"><p class="eyebrow">${e(current.brandName)} · FORMS</p><h2>Your website enquiry form</h2><p>Collect a name, email address and permission to reply. Every request enters this business’s investor CRM with your resource name.</p><span class="iv-tag">${s?.published?'Website published':'Private website draft'}</span>`;
       if(embed) {
         body+=`<form method="get" action="${route}">${hidden('view','forms')}<label class="iv-field">Resource name<input name="offer" value="${e(offer)}" minlength="2" maxlength="100" required></label><button class="button secondary">Update form code</button></form>`
@@ -78,6 +81,7 @@ export function investorPage(input: {programme: InvestorProgramme; csrf:string; 
           + `<label class="iv-field">Hosted form link<input readonly value="${e(embed.url)}"></label><label class="iv-field">Website embed code<textarea id="iv-form-code" readonly rows="5" spellcheck="false">${e(embed.snippet)}</textarea></label>`
           + '<div class="iv-actions"><button class="button" type="button" data-copy-template="iv-form-code" data-copy-success="Code copied. Paste it into your website’s HTML or embed block.">Copy embed code</button><p role="status" data-copy-status></p></div>'
           + '<p class="muted">Paste this code into your website’s HTML or embed block. The form works without a member login. Deliver the resource yourself; this records the request and permission to reply, not separate marketing consent.</p>';
+        if (dealFilter) body+=`<hr><h3>Guide and investor criteria form</h3><p>Visitors get the printable deal checklist first. They can then submit their criteria for matching deals.</p><a class="button secondary" href="${e(dealFilter.url)}" target="_blank" rel="noopener">Open the two-stage form</a><label class="iv-field">Website embed code<textarea id="iv-fit-form-code" readonly rows="5" spellcheck="false">${e(dealFilter.snippet)}</textarea></label><div class="iv-actions"><button class="button secondary" type="button" data-copy-template="iv-fit-form-code" data-copy-success="Code copied. Paste it into your website’s HTML or embed block.">Copy two-stage embed</button><p role="status" data-copy-status></p></div>`;
       } else body+=`<p>${current.features?.readOnly?'Your Desk is read-only, so the public form cannot receive new requests.':s?.published&&s.privacy_url?'The platform administrator needs to configure this installation’s public website address before form code can be shared.':'Add your website details and privacy notice, then review and publish the site before sharing a form.'}</p>`;
       body+=`<a href="${route}?view=settings#iv-site-setup">${canWrite?'Open website and privacy setup':'View website setup'}</a></section>`;
       if(embed) body+=`<script src="${route}/client.js" defer></script>`;
@@ -85,12 +89,14 @@ export function investorPage(input: {programme: InvestorProgramme; csrf:string; 
   }
   if(input.requirements) {
     const r=input.requirements;
-    body+=`<section class="iv-card"><h2>${e(r.contactName)} · Requirements</h2><a href="/portal/crm/contacts/${e(r.contactId)}">Open full investor record</a>`;
-    if(canWrite) body+=form('requirements',csrf,hidden('contactId',r.contactId)+hidden('version',r.version)+
-      area('Available capital — as stated by the investor','capital',r.capital,500)+area('Preferred locations','locations',r.locations)+
-      area('Investment interests','interests',r.interests)+area('Timing','timeframe',r.timeframe,500)+area('Internal notes and guidance','notes',r.notes,4000)+
-      '<button class="button" type="submit">Save requirements</button>');
-    else body+=`<dl>${[['Capital',r.capital],['Locations',r.locations],['Interests',r.interests],['Timing',r.timeframe],['Notes',r.notes]].map(([k,v])=>`<dt>${e(k)}</dt><dd>${e(v||'Not recorded')}</dd>`).join('')}</dl>`;
+    const summary = r.criteria ? investorCriteriaSummary(r.criteria) : null;
+    const details = [['Available capital',r.capital],['Locations',r.locations],['Investment interests',r.interests],['Timing',r.timeframe],['Funding',summary?.funding ?? ''],['Notes',r.notes]];
+    const saved = `<dl>${details.filter(([, value]) => value).map(([label, value]) => `<dt>${e(label)}</dt><dd>${e(value)}</dd>`).join('')}</dl>`;
+    body+=`<style>${INVESTOR_CRITERIA_STYLE}</style><section class="iv-card"><h2>${e(r.contactName)} · Investor criteria</h2><p><a href="/portal/crm/contacts/${encodeURIComponent(r.contactId)}">Open full investor record</a> · <a href="/portal/crm/opportunities">Back to pipeline</a></p>`;
+    if (canWrite) body+=form(`requirements?contact=${encodeURIComponent(r.contactId)}`,csrf,hidden('contactId',r.contactId)+hidden('version',r.version)+
+      (r.version && !r.criteria ? `<details><summary>Previously recorded requirements</summary>${saved}</details>` : '') +
+      investorCriteriaFields(r.criteria)+'<button class="button" type="submit">Save investor criteria</button>');
+    else body+=saved;
     body+='</section>';
   }
   if(current) {

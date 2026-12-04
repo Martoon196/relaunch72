@@ -723,12 +723,13 @@ test('book trigger retirement (159) cutover requires the exact applied Affiliate
 });
 
 test('named staff (160) cutover requires the exact applied book trigger retirement (159) and Affiliate Studio (158), and nothing beyond it', async()=>{
-  const all=(await discoverMigrations()).map(({filename,checksum})=>({filename,checksum}));
+  const directory=await prefixDirectory(160,'staff160-historical');
+  const all=(await discoverMigrations(directory)).map(({filename,checksum})=>({filename,checksum}));
   assert.equal(all.length,160);
   assert.deepEqual(all[159],{filename:GROUP_HQ_STAFF_MIGRATION,checksum:GROUP_HQ_STAFF_CHECKSUM});
   assert.deepEqual(all[158],{filename:MHP_BOOK_CRM_MIGRATION,checksum:MHP_BOOK_CRM_CHECKSUM});
   const through159=all.slice(0,159), staff=all[159]!;
-  const capable=(rows:typeof all,dir?:string)=>assertRuntimeSchemaCurrent(runtimePool(rows),dir,{});
+  const capable=(rows:typeof all,dir=directory)=>assertRuntimeSchemaCurrent(runtimePool(rows),dir,{});
   // Exactly 0160 pending (the code goes out first), or applied: ready.
   await capable(through159); await capable(all);
   // Two pending (0159 and 0160): not ready.
@@ -758,6 +759,13 @@ test('named staff (160) cutover requires the exact applied book trigger retireme
   const crlf=await variant('crlf',GROUP_HQ_STAFF_MIGRATION,sql.replace(/\n/g,'\r\n'));
   await capable(through159,crlf);
   assert.equal(createHash('sha256').update(sql,'utf8').digest('hex'),GROUP_HQ_STAFF_CHECKSUM);
+});
+
+test('investor criteria runtime waits for its schema migration', async()=>{
+  const directory=await prefixDirectory(161,'investor-criteria161');
+  const all=(await discoverMigrations(directory)).map(({filename,checksum})=>({filename,checksum}));
+  await assert.rejects(assertRuntimeSchemaCurrent(runtimePool(all.slice(0,160)),directory,{}),/first pending: 0161_investor_criteria_forms\.sql/);
+  await assertRuntimeSchemaCurrent(runtimePool(all),directory,{});
 });
 
 test('book trigger retirement 159 binary stays ready after the exact named staff (160) and nothing else', async()=>{
