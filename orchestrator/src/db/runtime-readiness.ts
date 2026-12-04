@@ -3,6 +3,7 @@ import type { Pool, QueryResultRow } from 'pg';
 import { methodSchemaBridgeAllowed } from './method-schema-bridge.js';
 import { DIRECT_WA_MIGRATION, DIRECT_WA_CHECKSUM } from './mhp-wa-direct-schema.js';
 import { CREATIVE_STUDIO_MIGRATION, CREATIVE_STUDIO_CHECKSUM } from './creative-studio-schema.js';
+import {allowPrivateMediaPilotLedger} from './native-media-pilot-schema.js';
 import { WEBINARS_MIGRATION, WEBINARS_CHECKSUM } from './webinar-schema.js';
 import { GROUP_HQ_SSO_MIGRATION, GROUP_HQ_SSO_CHECKSUM } from './group-hq-sso-schema.js';
 import { OPERATOR_OAUTH_MIGRATION, OPERATOR_OAUTH_CHECKSUM } from './operator-oauth-schema.js';
@@ -92,6 +93,7 @@ export async function assertRuntimeSchemaCurrent(
     }
     applied.set(row.filename, row.checksum);
   }
+  allowPrivateMediaPilotLedger(migrations,applied,env);
 
   // This pre-finance recovery build supports only the reviewed additive 0106.
   // A release which bundles 0106 takes the normal strict path and requires it.

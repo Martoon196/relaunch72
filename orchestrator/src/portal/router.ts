@@ -2016,7 +2016,7 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
     await handleSeoBlog(req, res, url, { service: deps.seoBlog, identity: portalIdentity, requestId: resolvedRequestContext.requestId, sessionSecret: deps.sessionSecret, vaultReady: deps.seoBlogVaultReady === true,
       socialConnectHere: deps.sessionCookieName !== '__Host-r72_content' && deps.productProfile?.id === 'property_predator_growth', socialConnectHost: callbackOrigin,
       ...(deps.portalBaseUrl ? { publicOrigin: deps.portalBaseUrl } : {}),
-      ...(deps.sessionCookieName === '__Host-r72_content' ? { applicationName: 'Relaunch72 Content' } : {}) });
+      ...(deps.sessionCookieName === '__Host-r72_content' ? { applicationName: 'Relaunch72 Content', privateNativeMediaHere:true } : {}) });
     return;
   }
   if (deps.kind === 'postgres' && (p === APPROVAL_QUEUE_ROUTE || p.startsWith(`${APPROVAL_QUEUE_ROUTE}/`) || p === CAMPAIGN_JOURNEY_ROUTE)) {

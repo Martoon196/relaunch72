@@ -58,6 +58,7 @@ export function creativeOverviewPage(shell: Shell, data: {
   readonly context: CreativeBrandContext; readonly kit: BrandKit | null; readonly sets: readonly CreativeSetSummary[];
   readonly articles: readonly { id: string; title: string; currentVersionId: string | null }[];
   readonly savedImages: readonly (SavedGeneratedImage & { previewUrl: string | null })[]; readonly rendererReady: boolean; readonly commandId: string;
+  readonly nativeVideoAvailable?:boolean;
   /** Optional pre-fill from an approved campaign proposal concept; the owner still reviews and submits. */
   readonly prefill?: URLSearchParams;
   /** Images generated from this brand's typed briefs, usable as backgrounds (no new provider call). */
@@ -67,6 +68,7 @@ export function creativeOverviewPage(shell: Shell, data: {
   readonly otherPatterns?: readonly import('../creative-studio/learning.js').PatternRow[] | null;
 }): string {
   const c = data.context, pre = data.prefill ?? new URLSearchParams();
+  const videoLink=data.nativeVideoAvailable?`<p><a class="button" href="${base(shell)}/videos">Create a private video</a></p>`:'';
   const radios = (name: string, options: [string, string][], checked: string) => options.map(([v, l]) => `<label><input type="radio" name="${name}" value="${e(v)}"${v === checked ? ' checked' : ''}> ${e(l)}</label>`).join('');
   const form = `<section class="card" aria-labelledby="new-h"><h2 id="new-h">Create images</h2>${!data.rendererReady ? '<p class="notice bad">The artwork renderer is not installed on this server, so no artwork can be produced yet.</p>' : ''}
 <form class="cs-form" method="post" action="${base(shell)}/draft" enctype="multipart/form-data">${csrfField(shell.csrf)}<input type="hidden" name="commandId" value="${e(data.commandId)}">
@@ -90,7 +92,7 @@ ${data.generatedImages?.length ? `<p class="small muted">Generated from your ima
     const r = s.set.request; const src = r.source.kind === 'offer' ? `Offer: ${r.source.name}` : r.source.kind === 'article' ? `Article: ${r.source.title}` : `Brief: ${r.source.text.slice(0, 60)}`;
     return `<tr><td><a href="${base(shell)}/s/${e(s.set.id)}">${e(s.set.createdAt.slice(0, 16).replace('T', ' '))}</a></td><td>${e(PURPOSE_LABELS[r.purpose])}</td><td>${e(src)}</td><td>${r.placements.map((p) => e(PLACEMENTS[p].label)).join(', ')}</td><td>${s.versionCount}</td><td>${s.approvedCount}</td></tr>`;
   }).join('')}</tbody></table>` : '<p class="muted">No artwork yet.</p>'}</section>`;
-  return layout(shell, 'Creative studio', `${STYLE}<div class="cs-hero"><div><h1>Creative studio</h1><p class="muted">Brand-aware images and ad creative for ${e(c.brandName)}. Drafts only — nothing is published, scheduled or spent.</p><ol class="cs-steps"><li>Create images</li><li>Compare</li><li>Edit</li><li>Approve</li><li>Download / add to campaign</li></ol></div></div>${kitSummary(shell, c, data.kit)}${form}${library}${data.otherPatterns === null ? '<p class="notice bad small">Patterns from your other brands could not be read right now.</p>' : ''}${data.otherPatterns?.length ? `<section class="card" aria-labelledby="pat-h"><h2 id="pat-h">Patterns from your other brands</h2><p class="small muted">Shared by you from another brand you manage. They carry no figures, names, offers or colours, and they are <strong>not evidence for ${e(c.brandName)}</strong>: test them here before relying on them. They are never added to proposals automatically.</p><ul>${data.otherPatterns.map((p) => `<li>${e(p.statement)} <span class="small muted">· shared ${e(p.decidedAt.slice(0, 10))}</span></li>`).join('')}</ul></section>` : ''}`);
+  return layout(shell, 'Creative studio', `${STYLE}<div class="cs-hero"><div><h1>Creative studio</h1><p class="muted">Brand-aware images and ad creative for ${e(c.brandName)}. Drafts only — nothing is published, scheduled or spent.</p><ol class="cs-steps"><li>Create images</li><li>Compare</li><li>Edit</li><li>Approve</li><li>Download / add to campaign</li></ol>${videoLink}</div></div>${kitSummary(shell, c, data.kit)}${form}${library}${data.otherPatterns === null ? '<p class="notice bad small">Patterns from your other brands could not be read right now.</p>' : ''}${data.otherPatterns?.length ? `<section class="card" aria-labelledby="pat-h"><h2 id="pat-h">Patterns from your other brands</h2><p class="small muted">Shared by you from another brand you manage. They carry no figures, names, offers or colours, and they are <strong>not evidence for ${e(c.brandName)}</strong>: test them here before relying on them. They are never added to proposals automatically.</p><ul>${data.otherPatterns.map((p) => `<li>${e(p.statement)} <span class="small muted">· shared ${e(p.decidedAt.slice(0, 10))}</span></li>`).join('')}</ul></section>` : ''}`);
 }
 
 /** Shown above the kit form while the brand has no logo on record. Nothing here is saved until the button is pressed. */
