@@ -3,6 +3,8 @@ import { isIP } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 import {
   PROPERTY_PREDATOR_EXTERNAL_EVENT_MAX_BODY_BYTES,
+  parsePropertyPredatorExternalEventBody,
+  type PropertyPredatorExternalEventType,
   PropertyPredatorExternalEventBodyTooLargeError,
   PropertyPredatorExternalEventContractError,
 } from './contracts.js';
@@ -30,6 +32,7 @@ export interface PropertyPredatorExternalEventRouterBinding {
   readonly sharedSecret: Uint8Array;
   /** Store is already bound to this key's trusted server-side workspace. */
   readonly store: PropertyPredatorExternalEventStore;
+  readonly allowedTypes?: readonly PropertyPredatorExternalEventType[];
 }
 
 export interface PropertyPredatorExternalEventRouterOptions {
@@ -183,6 +186,7 @@ export function createPropertyPredatorExternalEventHandler(
       keyId: binding.keyId,
       sharedSecret: Buffer.from(binding.sharedSecret),
       store: binding.store,
+      allowedTypes: binding.allowedTypes ? Object.freeze([...binding.allowedTypes]) : undefined,
     }));
   }
   if (bindings.size === 0) throw new Error('at least one Property Predator external-event key binding is required');
@@ -253,6 +257,11 @@ export function createPropertyPredatorExternalEventHandler(
     }
 
     try {
+      if (binding.allowedTypes
+          && !binding.allowedTypes.includes(parsePropertyPredatorExternalEventBody(rawBody).type)) {
+        sendJson(res, 403, { error: 'event_type_not_authorised' });
+        return;
+      }
       const result = await binding.store.record({ rawBody, verifiedSignature });
       notifyHealth(options.onRuntimeAvailable);
       sendJson(res, result.replayed ? 200 : 202, {

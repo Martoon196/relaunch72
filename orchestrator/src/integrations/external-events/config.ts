@@ -22,6 +22,7 @@ export interface PropertyPredatorExternalEventEnvConfig {
   /** Safe for health output. Never contains configured values. */
   readonly blockers: readonly string[];
   readonly binding?: PropertyPredatorExternalEventKeyBindingConfig;
+  readonly signupBinding?: PropertyPredatorExternalEventKeyBindingConfig;
 }
 
 function enabledState(raw: string | undefined): { enabled: boolean; invalid: boolean } {
@@ -42,7 +43,7 @@ function decodedSecret(raw: string): Uint8Array | undefined {
 }
 
 /**
- * Load one dedicated key-to-workspace mapping without touching the database.
+ * Load the existing key and optional dedicated sign-up key for the same workspace.
  * Disabled is the default. Invalid attempted enablement is returned as safe
  * readiness blockers so the process can stay live while the route fails closed.
  */
@@ -131,6 +132,13 @@ export function loadPropertyPredatorExternalEventConfig(
       blockers: Object.freeze(blockers),
     });
   }
+  const signupKeyId = env.PROPERTY_PREDATOR_SIGNUP_EVENTS_KEY_ID?.trim() ?? '';
+  const signupRawSecret = env.PROPERTY_PREDATOR_SIGNUP_EVENTS_HMAC_SECRET_BASE64URL?.trim() ?? '';
+  const signupSecret = decodedSecret(signupRawSecret);
+  const signupBinding = KEY_ID_PATTERN.test(signupKeyId) && signupKeyId !== keyId
+    && signupSecret && signupRawSecret !== rawSecret && !otherSecrets.includes(signupRawSecret)
+    ? Object.freeze({ keyId: signupKeyId, workspaceId, sharedSecret: signupSecret })
+    : undefined;
   return Object.freeze({
     enabled: true,
     configurationReady: true,
@@ -139,5 +147,6 @@ export function loadPropertyPredatorExternalEventConfig(
     renderProxyTrusted,
     blockers: Object.freeze([]),
     binding: Object.freeze({ keyId, workspaceId, sharedSecret }),
+    ...(signupBinding ? { signupBinding } : {}),
   });
 }
