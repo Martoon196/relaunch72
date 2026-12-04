@@ -73,6 +73,9 @@ test('two-stage investor signup records one deal and a typed profile without ove
         agreed_next_step:'Confirm when funds can be released', follow_up_on:'2026-12-10', internal_notes:'Ask whether timing depends on the sale.' };
       await assert.rejects(service.saveRequirements(identity, { ...consult, capital_gbp:'1e5' }), /whole amount in pounds/);
       await assert.rejects(service.saveRequirements(identity, { ...consult, follow_up_on:'2026-02-30' }), /valid follow-up date/);
+      await assert.rejects(service.saveRequirements(identity, {
+        ...consult, internal_notes:'"'.repeat(2000), fit_notes:'"'.repeat(1200),
+      }), /consultation is too long to save/);
       await service.saveRequirements(identity, consult);
       const saved = (await service.requirements(identity, contact)).criteria;
       assert.deepEqual(saved?.strategies, ['btl','title_split','rent_to_sa','land']);

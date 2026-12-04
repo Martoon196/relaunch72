@@ -212,7 +212,12 @@ export class InvestorService {
       await tx.query(`INSERT INTO app.investor_requirements(workspace_id,contact_id,capital_notes,locations,interests,timeframe,notes,criteria)
         VALUES(app_private.current_workspace_id(),$1,$2,$3,$4,$5,$6,$7::jsonb) ON CONFLICT(workspace_id,contact_id) DO UPDATE SET
         capital_notes=EXCLUDED.capital_notes,locations=EXCLUDED.locations,interests=EXCLUDED.interests,timeframe=EXCLUDED.timeframe,notes=EXCLUDED.notes,
-        criteria=EXCLUDED.criteria,row_version=app.investor_requirements.row_version+1,updated_at=clock_timestamp()`,[id,...values,saved ? JSON.stringify(saved) : null]);
+        criteria=EXCLUDED.criteria,row_version=app.investor_requirements.row_version+1,updated_at=clock_timestamp()`,[id,...values,saved ? JSON.stringify(saved) : null]).catch((error: unknown) => {
+        if (error instanceof Error && 'constraint' in error && error.constraint === 'investor_requirements_criteria_check') {
+          throw new InvestorError(400, 'This consultation is too long to save. Shorten the notes or deal-breakers and try again.');
+        }
+        throw error;
+      });
       if (summary) await tx.query(`INSERT INTO app.activities(workspace_id,contact_id,activity_type,channel,actor_kind,actor_user_id,subject,body,request_id)
         VALUES(app_private.current_workspace_id(),$1,'investor.criteria.saved','crm','user',app_private.current_user_id(),'Investor criteria saved',$2,$3)`,
         [id,[summary.interests,summary.locations,summary.capital,summary.funding,summary.timeframe,summary.notes].filter(Boolean).join('\n') || null,context.requestId]);
