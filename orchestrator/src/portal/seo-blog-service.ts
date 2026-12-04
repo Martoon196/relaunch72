@@ -5,6 +5,7 @@
  */
 
 import { createCreativeWorkerJobs } from './creative-studio-worker.js';
+import { createNativeMediaPilot, type NativeMediaPilot } from './native-media-pilot.js';
 import { creativeRenderRunner } from './creative-studio-composition.js';
 import type { Pool } from 'pg';
 import { PgSeoLimitsService, type SeoLimitsService } from './seo-blog-limits-service.js';
@@ -52,6 +53,7 @@ export interface PortalSeoBlogService {
   /** Creative Studio: mounted only when CREATIVE_STUDIO_ENABLED=true (after migration 0144). Renders are local; paid images go through the worker's shared admission. */
   readonly creativeEnabled?: boolean;
   creativeFor?(identity: PortalSessionIdentity, requestId: string, engine: SeoBlogEngine): CreativeStudioService | null;
+  nativeMediaPilotFor?(identity:PortalSessionIdentity,requestId:string):NativeMediaPilot|null;
   /** Receipted outputs of the existing article-image pipeline that the studio may reuse. */
   creativeSavedImages?(identity: PortalSessionIdentity, requestId: string, engine: SeoBlogEngine, brandId: string): Promise<SavedImageWithPreview[]>;
   /** Public brand enquiry capture into the existing CRM (studio enabled and a CRM command pool composed). */
@@ -112,6 +114,7 @@ export function createPortalSeoBlogService(contentCommandPool: Pool, env: NodeJS
     : undefined;
   const service: PortalSeoBlogService = {
     limitsFor: (identity, requestId) => new PgSeoLimitsService(contentCommandPool, identity, requestId),
+    nativeMediaPilotFor: (identity,requestId) => createNativeMediaPilot(contentCommandPool,identity,requestId,env),
     generation: runtime.llm ? 'live' : 'unavailable',
     research: runtime.search.mode === 'live' ? 'live' : 'unconfigured',
     social: socialReady ? 'live' : 'unavailable',

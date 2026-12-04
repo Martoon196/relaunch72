@@ -35,7 +35,12 @@ import { assertExpectedDatabaseInstallation } from '../db/installation-identity.
 import { requestDatabaseContext } from '../db/rls.js';
 import { createGroupHqCrmReadMount, loadGroupHqCrmConfig } from '../integrations/group-hq-crm/read.js';
 import { createGroupHqInboxCrmMount, createInboxCrmRunner, loadInboxCrmConfig, type InboxCrmConfig } from '../integrations/group-hq-crm/inbox.js';
+import { RecordingTestTransport } from '../integrations/group-hq-crm/staff.js';
 import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/leadrelay/crm-feed.js';
+import { createKpukBriefIntake, loadKpukBriefIntakeConfig, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
+import { createPgCrmTransactionRunner } from '../crm-pg/repository.js';
+import { createHnhLeadIntake, loadHnhLeadConfig, type HnhLeadIntake } from '../integrations/hnh-leads/intake.js';
+import { createWordPressLeadIntake, loadWordPressLeadConfig, type WordPressLeadIntake } from '../integrations/wordpress-leads/intake.js';
 import { createGroupHqWebinarsReadMount } from '../integrations/group-hq-crm/webinars.js';
 import { GroupHqHandoff, loadGroupHqSsoConfig } from './group-hq-sso.js';
 import { MHP_AUTH_ORIGIN } from '../mhp/auth-service.js';
@@ -215,6 +220,9 @@ import { ppEmailBounceEffects, ppEmailBounceSourceDefault } from '../pp-followup
 export interface PgPortalPlatform {
   groupHqCrm?: ReturnType<typeof createGroupHqCrmReadMount>;
   groupHqInboxCrm?: ReturnType<typeof createGroupHqInboxCrmMount>;
+  kpukBriefIntake?: KpukBriefIntake;
+  wordPressLeadIntake?: WordPressLeadIntake;
+  hnhLeadIntake?: HnhLeadIntake;
   /** LeadRelay enquiries and call results copied into the brand CRM (started by the server; inert unless enabled). */
   leadrelayFeed?: LeadRelayCrmFeed;
   groupHqWebinars?: ReturnType<typeof createGroupHqWebinarsReadMount>;
@@ -1544,9 +1552,32 @@ export async function buildPgPortalPlatform(
       log: line => (line.includes('"level":"warn"') || line.startsWith('LeadRelay CRM feed is off') ? console.warn : console.info)(line) });
     try {
       if (inboxConfigFailed) throw new Error('Inbox command configuration is invalid');
-      if (inboxConfig) groupHqInboxCrm = createGroupHqInboxCrmMount(webPool, commandPool, inboxConfig, { leadrelayFeed, emailProtection });
+      // Named staff (0160): only the in-process test transport exists. Without it a staff message stays visibly queued.
+      const staffTransport = env.GHQ_STAFF_TEST_TRANSPORT === 'enabled' ? new RecordingTestTransport() : undefined;
+      if (inboxConfig) groupHqInboxCrm = createGroupHqInboxCrmMount(webPool, commandPool, inboxConfig, { leadrelayFeed, emailProtection, staffTransport });
     } catch {
       console.warn('Group HQ inbox command bridge is unavailable; customer workspaces remain mounted.');
+    }
+    let kpukBriefIntake: KpukBriefIntake | undefined;
+    try {
+      const kpukBriefConfig = loadKpukBriefIntakeConfig(env, inboxConfig);
+      if (kpukBriefConfig) kpukBriefIntake = createKpukBriefIntake(kpukBriefConfig, createPgCrmTransactionRunner(commandPool));
+    } catch {
+      console.warn('KPUK Investor Brief intake configuration is incomplete or invalid.');
+    }
+    let wordPressLeadIntake: WordPressLeadIntake | undefined;
+    try {
+      const wordPressLeadConfig = loadWordPressLeadConfig(env, inboxConfig);
+      if (wordPressLeadConfig) wordPressLeadIntake = createWordPressLeadIntake(wordPressLeadConfig, createPgCrmTransactionRunner(commandPool));
+    } catch {
+      console.warn('Prop Invest UK WordPress lead intake configuration is incomplete or invalid.');
+    }
+    let hnhLeadIntake: HnhLeadIntake | undefined;
+    try {
+      const hnhLeadConfig = loadHnhLeadConfig(env, inboxConfig);
+      if (hnhLeadConfig) hnhLeadIntake = createHnhLeadIntake(hnhLeadConfig, createPgCrmTransactionRunner(commandPool));
+    } catch {
+      console.warn('Hello New Home lead intake configuration is incomplete or invalid.');
     }
     const auth = new PgPortalAuthService({ readPool: webPool, commandPool: identityPool });
     const crm = createPgPortalCrmService({
@@ -1605,6 +1636,9 @@ export async function buildPgPortalPlatform(
       mhpKitJobs,
       groupHqCrm,
       groupHqInboxCrm,
+      kpukBriefIntake,
+      wordPressLeadIntake,
+      hnhLeadIntake,
       leadrelayFeed,
       groupHqWebinars,
       groupHqSso,

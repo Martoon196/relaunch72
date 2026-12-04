@@ -15,6 +15,7 @@ import {PrivateMediaFiles} from '../../creative-studio/media-private-files.js';
 import {PgPrivateObjectProbeWorker,PgPrivateObjectCleanupWorker} from '../../creative-studio/media-object-sources.js';
 import {renderLocalVideoFile,sweepMediaRenderTemps} from '../../creative-studio/media-local-render.js';
 import { randomUUID } from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import { createWorkerDatabasePool } from '../../db/pool.js';
 import { PgVideoSourceProbeWorker } from '../../creative-studio/media-source-probe.js';
 import { PgLocalRenderWorker,runQueuedLocalRender,renderLocalVideo } from '../../creative-studio/media-local-render-pg-store.js';
@@ -25,8 +26,20 @@ const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]
 async function main():Promise<void>{
   const [action,workspaceId,id]=process.argv.slice(2);
   workerCommandGate(process.env,action??'');
+  const pilotWorkspace=process.env.RL72_MEDIA_PILOT_WORKSPACE_ID?.trim().toLowerCase();
+  if(pilotWorkspace&&(!UUID.test(pilotWorkspace)||(action!=='serve'&&workspaceId?.toLowerCase()!==pilotWorkspace)))
+    throw new Error('The media pilot worker requires its configured workspace.');
   if(action!=='serve'&&(!UUID.test(workspaceId??'')||(!['tick','cleanup-objects','attest-native'].includes(action??'')&&!UUID.test(id??''))))
     throw new Error('Exactly one workspace UUID and source/job UUID required.');
+  if(action==='serve'||action==='tick'||action==='probe'||action==='render-local'){
+    if(process.platform!=='linux')throw new Error('The media worker requires Linux.');
+    for(const [tool,option] of [['ffmpeg','-version'],['ffprobe','-version'],['prlimit','--version'],['timeout','--version']] as const){
+      if(spawnSync(tool,[option],{timeout:3000,stdio:'ignore',shell:false}).status!==0){
+        console.error('Media worker preflight could not run:',tool);
+        throw new Error('A required media worker executable is unavailable: '+tool);
+      }
+    }
+  }
   await sweepMediaRenderTemps();
   const pool=createWorkerDatabasePool(process.env);
   try{
@@ -41,7 +54,10 @@ async function main():Promise<void>{
     if(action==='serve'){
       const controller=new AbortController(),stop=()=>controller.abort();process.once('SIGTERM',stop);process.once('SIGINT',stop);
       const discovery=new PgMediaServiceDiscovery(pool,requestId);
-      try{await runMediaService({workspaces:after=>discovery.workspaces(after),sweepRenderTemps:sweepMediaRenderTemps,
+      const workspaces=(after:string|null)=>pilotWorkspace
+        ? Promise.resolve(after?[]:[pilotWorkspace])
+        : discovery.workspaces(after);
+      try{await runMediaService({workspaces,sweepRenderTemps:sweepMediaRenderTemps,
        cleanup:async ws=>{if(process.env.RL72_MEDIA_NATIVE_CALENDAR_ENABLED==='true')await new PgNativeVideoJitWorker(pool,requestId).attest(ws);await new PgMediaRetentionWorker(pool,requestId,files).sweep(ws);if(files)await new PgPrivateObjectCleanupWorker(pool,requestId,files).sweep(ws,10);},
        tick:ws=>runOfflineMediaTick(ws,{pending:(w,n)=>new PgOfflineMediaDiscovery(pool,requestId).pending(w,n,!!files),probe:probeSource,render:(w,id)=>runQueuedLocalRender(w,id,{ledger:new PgLocalRenderWorker(pool,requestId),renderer:renderLocalVideo,objectRenderer})},{limit:1,signal:controller.signal}),
        onError:()=>console.error('Offline media batch held; retrying after bounded delay')},{signal:controller.signal});}

@@ -19,6 +19,7 @@ class R72Pub_Admin {
 		return array(
 			'connection'  => __( 'Connection', 'relaunch72-publisher' ),
 			'seo'         => __( 'SEO', 'relaunch72-publisher' ),
+			'lead_capture' => __( 'Lead Capture', 'relaunch72-publisher' ),
 			'posts'       => __( 'Managed posts', 'relaunch72-publisher' ),
 			'diagnostics' => __( 'Diagnostics', 'relaunch72-publisher' ),
 			'activity'    => __( 'Activity', 'relaunch72-publisher' ),
@@ -27,7 +28,7 @@ class R72Pub_Admin {
 
 	public static function init() {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
-		foreach ( array( 'rotate', 'disconnect', 'pause', 'resume', 'save', 'public_check', 'seo_preview', 'seo_apply', 'allow', 'detach' ) as $action ) {
+		foreach ( array( 'rotate', 'disconnect', 'pause', 'resume', 'save', 'lead_capture_save', 'lead_capture_retry', 'public_check', 'seo_preview', 'seo_apply', 'allow', 'detach' ) as $action ) {
 			add_action( 'admin_post_r72pub_' . $action, array( __CLASS__, 'handle_' . $action ) );
 		}
 		add_filter( 'plugin_action_links_' . plugin_basename( R72PUB_FILE ), array( __CLASS__, 'links' ) );
@@ -145,6 +146,24 @@ class R72Pub_Admin {
 		self::guard( 'public_check' );
 		set_transient( 'r72pub_public_check', self::public_check(), 3600 );
 		self::done( 'diagnostics', 'checked' );
+	}
+
+	public static function handle_lead_capture_save() {
+		self::guard( 'lead_capture_save' );
+		$settings = array( 'enabled' => '1' === self::text( 'enabled' ) );
+		foreach ( array( 'form_path', 'form_id', 'email_path', 'name_path', 'phone_path' ) as $key ) {
+			$settings[ $key ] = self::text( $key );
+		}
+		$settings['pilot_email'] = strtolower( self::text( 'pilot_email' ) );
+		$secret = isset( $_POST['signing_key'] ) && is_string( $_POST['signing_key'] ) ? wp_unslash( $_POST['signing_key'] ) : '';
+		$saved  = R72Pub_Lead_Capture::save( $settings, $secret );
+		self::done( 'lead_capture', $saved ? 'saved' : 'lead_capture_invalid' );
+	}
+
+	public static function handle_lead_capture_retry() {
+		self::guard( 'lead_capture_retry' );
+		R72Pub_Lead_Capture::retry_review();
+		self::done( 'lead_capture', 'lead_capture_retried' );
 	}
 
 	public static function handle_allow() {
@@ -329,6 +348,8 @@ class R72Pub_Admin {
 			'paused'       => __( 'Incoming writes are paused. Relaunch72 can still check status and reconcile.', 'relaunch72-publisher' ),
 			'resumed'      => __( 'Incoming writes resumed.', 'relaunch72-publisher' ),
 			'saved'        => __( 'Settings saved.', 'relaunch72-publisher' ),
+			'lead_capture_invalid' => __( 'Lead Capture settings could not be saved. Check the form mapping, the signing key and the database.', 'relaunch72-publisher' ),
+			'lead_capture_retried' => __( 'Review items for the current form and pilot scope will be retried.', 'relaunch72-publisher' ),
 			'checked'      => __( 'Public output check finished.', 'relaunch72-publisher' ),
 			'allowed'      => __( 'The next Relaunch72 update may replace manual edits on that post.', 'relaunch72-publisher' ),
 			'detached'     => __( 'Post detached. Relaunch72 will not update it again.', 'relaunch72-publisher' ),
@@ -348,6 +369,42 @@ class R72Pub_Admin {
 			/* translators: 1: plugin version, 2: WordPress version, 3: PHP version, 4: minimum WordPress, 5: minimum PHP */
 			sprintf( __( 'Plugin %1$s · WordPress %2$s · PHP %3$s. Supported: WordPress %4$s or newer, PHP %5$s or newer.', 'relaunch72-publisher' ), R72PUB_VERSION, get_bloginfo( 'version' ) . ( $wp_ok ? '' : ' (' . __( 'unsupported', 'relaunch72-publisher' ) . ')' ), PHP_VERSION . ( $php_ok ? '' : ' (' . __( 'unsupported', 'relaunch72-publisher' ) . ')' ), R72PUB_MIN_WP, R72PUB_MIN_PHP )
 		) . '</p>';
+	}
+
+	private static function tab_lead_capture() {
+		$settings = R72Pub_Lead_Capture::settings();
+		$counts   = R72Pub_Lead_Capture::counts();
+		echo '<h2>' . esc_html__( 'Thrive Lead Capture', 'relaunch72-publisher' ) . '</h2>';
+		echo '<p>' . esc_html__( 'Copy one selected Thrive API form to Relaunch72 CRM. Keep the existing Thrive form and its Brevo connection in place.', 'relaunch72-publisher' ) . '</p>';
+		echo '<p>' . esc_html__( 'Site ID', 'relaunch72-publisher' ) . ' <code>' . esc_html( R72Pub_Settings::site_id() ) . '</code></p>';
+		if ( get_transient( 'r72pub_lead_capture_save_failed' ) ) {
+			echo '<div class="notice notice-error inline"><p>' . esc_html__( 'A recent form submission could not be saved to the Relaunch72 queue. Check the WordPress database and Thrive submissions.', 'relaunch72-publisher' ) . '</p></div>';
+		}
+		self::form_open( 'lead_capture_save', false );
+		echo '<p><label><input type="checkbox" name="enabled" value="1" ' . checked( ! empty( $settings['enabled'] ), true, false ) . '> ' . esc_html__( 'Enable Lead Capture', 'relaunch72-publisher' ) . '</label></p>';
+		$fields = array(
+			'form_path'   => __( 'Form identifier field path', 'relaunch72-publisher' ),
+			'form_id'     => __( 'Exact form identifier', 'relaunch72-publisher' ),
+			'email_path'  => __( 'Email field path', 'relaunch72-publisher' ),
+			'name_path'   => __( 'Name field path', 'relaunch72-publisher' ),
+			'phone_path'  => __( 'WhatsApp or phone field path', 'relaunch72-publisher' ),
+			'pilot_email' => __( 'Pilot email address', 'relaunch72-publisher' ),
+		);
+		echo '<p class="description">' . esc_html__( 'Use the field names from the Thrive submission. A dot separates nested fields. Set a pilot email to capture only that address.', 'relaunch72-publisher' ) . '</p>';
+		echo '<table class="form-table" role="presentation"><tbody>';
+		foreach ( $fields as $key => $label ) {
+			echo '<tr><th scope="row"><label for="r72_' . esc_attr( $key ) . '">' . esc_html( $label ) . '</label></th><td><input class="regular-text code" id="r72_' . esc_attr( $key ) . '" type="' . ( 'pilot_email' === $key ? 'email' : 'text' ) . '" name="' . esc_attr( $key ) . '" value="' . esc_attr( $settings[ $key ] ) . '"></td></tr>';
+		}
+		echo '<tr><th scope="row"><label for="r72_lead_key">' . esc_html__( 'Lead signing key', 'relaunch72-publisher' ) . '</label></th><td><input id="r72_lead_key" name="signing_key" class="regular-text" type="password" autocomplete="new-password" maxlength="256" /><p class="description">' . esc_html( R72Pub_Lead_Capture::has_secret() ? __( 'A lead signing key is saved. Leave this blank to keep it.', 'relaunch72-publisher' ) : __( 'Enter the dedicated key configured for this WordPress site in Relaunch72.', 'relaunch72-publisher' ) ) . '</p></td></tr>';
+		echo '</tbody></table>';
+		submit_button( __( 'Save Lead Capture', 'relaunch72-publisher' ) );
+		echo '</form><h2>' . esc_html__( 'Delivery queue', 'relaunch72-publisher' ) . '</h2>';
+		echo '<p>' . esc_html( sprintf( __( 'Pending %1$d · Delivered %2$d · Needs review %3$d', 'relaunch72-publisher' ), (int) ( $counts['pending'] ?? 0 ), (int) ( $counts['delivered'] ?? 0 ), (int) ( $counts['review'] ?? 0 ) ) ) . '</p>';
+		if ( ! empty( $counts['review'] ) && ! empty( $settings['enabled'] ) ) {
+			self::form_open( 'lead_capture_retry', false );
+			submit_button( __( 'Retry review items', 'relaunch72-publisher' ), 'secondary', 'submit', false );
+			echo '</form>';
+		}
 	}
 
 	private static function tab_connection() {

@@ -1,0 +1,8 @@
+.git
+**/node_modules
+**/.env
+**/.env.*
+**/.playwright-browsers
+**/__pycache__
+**/coverage
+**/*.log

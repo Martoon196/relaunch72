@@ -63,8 +63,8 @@ export function creativeMediaLocalRenderPage(shell:Shell, model:{
    +(o.durationMs/1000).toFixed(1)+'s'
    +'<p><video controls playsinline preload="none" width="320" src="'+path
    +'/local-outputs/'+e(o.id)+'/stream">Private review preview only</video></p>'
-   +'<p class="small muted">Private render'
-   +'. Review and approve before posting.</p>'+creativeMediaErasureForm(shell,'local_output',o.id)+'</li>').join('');
+   +'<p><a href="'+path+'/local-outputs/'+e(o.id)+'/download">Download MP4</a> · '
+   +'<a href="'+path+'/local-outputs/review">Review privately</a></p>'+creativeMediaErasureForm(shell,'local_output',o.id)+'</li>').join('');
  const intro='<section class="card"><h1>Create a video</h1>'
   +'<p>Choose a checked video and your saved edit.'
   +' Videos can be up to five minutes long, with a 20 MB download limit. Quality adjusts to fit. We trim clips, preserve audio and add your captions.'

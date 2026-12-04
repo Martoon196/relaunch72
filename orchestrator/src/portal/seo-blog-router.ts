@@ -43,6 +43,8 @@ import { ARTICLE_FOLDS, approvedOutcome, longWhen, putBackParent, type ResumeFac
 import { keepIfUnchanged, putBackOffers, putBackSentence, restoreCitationsDetailed } from '../seo-blog/citation-edit.js';
 import {exportPostDraft} from '../seo-blog/platform-drafts.js';
 import { creativeKitPage, creativeOverviewPage, creativeSetPage } from './creative-studio-view.js';
+import {isNativeMediaRoute,sendPrivateMp4} from './native-media-pilot.js';
+import {MEDIA_CUT_EDITOR_SCRIPT} from './media-cut-editor.js';
 import { limitsPage } from './seo-blog-limits-view.js';
 import { brandDnaPage } from './brand-dna-view.js';
 import { websiteLookProposal } from '../creative-studio/website-look.js';
@@ -195,6 +197,7 @@ function int(value: string | null, field: string): number {
 
 /** The studio page a failed creative POST returns to (with its message), instead of the studio overview. */
 export function creativeReturnPage(rest: string): string {
+  if(isNativeMediaRoute(rest))return rest==='creative/erase'?'creative/videos':rest;
   const p = rest.split('/');
   if (p[1] === 'generate') return p[2] && p[3] === 'request' ? `creative/generate/${p[2]}` : 'creative/generate';
   if (p[1] === 'enquiries') return 'creative/enquiries';
@@ -242,6 +245,8 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
   const brandMatch = BRAND_PATH.exec(path);
   const brandId = brandMatch?.[1]?.toLowerCase() ?? null;
   const rest = brandMatch?.[2] ?? '';
+  const pilot = input.service.nativeMediaPilotFor?.(identity,input.requestId) ?? null;
+  const native = brandId===pilot?.workspace?pilot:null;
   const back = (tab: string) => `${SEO_BLOG_BASE}/b/${brandId}/${tab}`;
   // Set once a POST has been accepted for handling: whether notices are signed for the founder.
   let founder = false;
@@ -252,6 +257,7 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
 
   try {
     if (method === 'POST') {
+      if(isNativeMediaRoute(rest)&&!native)throw new SeoBlogError(404,'That video page is unavailable.');
       const origin = req.headers.origin;
       const host = req.headers.host;
       if ((origin && host && new URL(origin).host !== host) || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) {
@@ -294,6 +300,11 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
       founder = await isFounder(input);
       // Production rules are founder-only: anyone else gets the same answer as an action that does not exist.
       if (brandId && rest.split('/')[0] === 'methods' && !founder) throw new SeoBlogError(404, 'That action was not found.');
+      if(isNativeMediaRoute(rest)){
+        if(!native)throw new SeoBlogError(404,'That video page is unavailable.');
+        const receipt=await native.submit(rest,form.fields,form.file);
+        return ok(back('creative/'+receipt.tab),receipt.message);
+      }
       // Affiliate Studio: only in the new look with AFFILIATE_STUDIO on; otherwise these paths answer as before.
       const affiliatePosting = previewOn && brandId && isAffiliatePost(rest) ? input.service.affiliateFor?.(identity, input.requestId) : undefined;
       if (affiliatePosting && brandId) return await affiliatePost({ res, engine, actor, brandId, rest, stores: affiliatePosting, f, all: (name) => form.fields.getAll(name), file: form.file, ok,
@@ -301,6 +312,10 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
       return await handlePost(res, engine, actor, path, brandId, rest, form, f, back, ok, input, founder);
     }
     if (method !== 'GET' && method !== 'HEAD') throw new SeoBlogError(405, 'Use the controls on the page.');
+    if(path===`${SEO_BLOG_BASE}/media-cut-editor.js`){
+      if(!pilot)throw new SeoBlogError(404,'That video page is unavailable.');
+      return send(res,200,method==='HEAD'?'':MEDIA_CUT_EDITOR_SCRIPT,'text/javascript; charset=utf-8');
+    }
 
     if (path === `${SEO_BLOG_BASE}/switch`) {
       const target = url.searchParams.get('brand') ?? '';
@@ -339,6 +354,11 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
     }
     if (!brandId) throw new SeoBlogError(404, 'That page was not found.');
     const brand = await engine.getBrand(actor, brandId);
+    if(isNativeMediaRoute(rest)){
+      if(!native)throw new SeoBlogError(404,'That video page is unavailable.');
+      const asset=await native.asset(rest);
+      if(asset)return sendPrivateMp4(req,res,asset.bytes,asset.download);
+    }
     if (rest === 'image/status') { const st = await engine.imageJobStatus(actor, brandId, url.searchParams.get('article') ?? '', url.searchParams.get('job') ?? ''); return send(res, 200, JSON.stringify({ ...st, detail: ownerWords(st.detail) }), 'application/json; charset=utf-8'); }
     const privateImage = new RegExp(`^media/(${UUID})/([0-9a-f]{64})\\.jpg$`, 'i').exec(rest);
     if (privateImage) {
@@ -365,6 +385,10 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
     })() : undefined;
     const shell = (tab: SeoBlogTab): Shell => ({ brands, brand, tab, csrf, ...messages, limitsAvailable, applicationName: input.applicationName,creatorsAvailable:engine.campaignCreatorsReady,methodsAvailable:engine.productionMethodsReady,creativeAvailable:input.service.creativeEnabled===true,
       ...(previewOn ? { preview: { needsYou: previewNeeds, path, ...(previewAutopilot ? { autopilot: previewAutopilot } : {}), ...(previewQueue ? { queue: previewQueue } : {}), ...(engine.keywordListsReady ? { keywords: true } : {}) } } : {}) });
+    if(native&&isNativeMediaRoute(rest)){
+      const page=await native.page(rest,shell('creative'));
+      return send(res,200,method==='HEAD'?'':page);
+    }
     if (rest === 'creative' || rest.startsWith('creative/')) {
       const studio = input.service.creativeFor?.(identity, input.requestId, engine) ?? null;
       if (!studio) throw new SeoBlogError(404, 'The creative studio is not enabled.');
@@ -403,7 +427,7 @@ export async function handleSeoBlog(req: IncomingMessage, res: ServerResponse, u
         const generatedImages = (generated?.state.generations ?? []).slice(0, 12).map((g) => ({ id: g.id, label: `Generated ${g.createdAt.slice(0, 10)} (${g.width}×${g.height})`,
           previewUrl: generatedUrl(g.id) }));
         const generation = { available: studio.generationAvailable, enabled: generated?.brand.settings.studioImages?.enabled === true, remaining: 0 };
-        return send(res, 200, creativeOverviewPage(shell('creative'), { ...overview, otherPatterns, generatedImages, generation, prefill: url.searchParams, savedImages: saved.map((x) => ({ ...x, previewUrl: x.previewAssetId ? `${SEO_BLOG_BASE}/b/${brandId}/media/${x.previewAssetId}/${x.previewSha256}.jpg` : null })), commandId: randomUUID() }));
+        return send(res, 200, creativeOverviewPage(shell('creative'), { ...overview, otherPatterns, generatedImages, generation, prefill: url.searchParams, savedImages: saved.map((x) => ({ ...x, previewUrl: x.previewAssetId ? `${SEO_BLOG_BASE}/b/${brandId}/media/${x.previewAssetId}/${x.previewSha256}.jpg` : null })), commandId: randomUUID(), nativeVideoAvailable:native!==null }));
       }
       // ── Typed-brief image generation ──
       const media = (assetId: string, sha: string) => `${SEO_BLOG_BASE}/b/${brandId}/media/${assetId}/${sha}.jpg`;

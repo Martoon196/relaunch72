@@ -561,6 +561,8 @@ export interface PostgresPortalDeps extends PortalCommonDeps {
   followupFlows?: Pick<PortalFollowupFlowService, 'snapshot' | 'review' | 'save' | 'publish' | 'preview' | 'simulate' | 'message'>;
   /** SEO blog engine for owned brands. Absent unless SEO_BLOG_ENABLED=true and the content identity is ready. */
   seoBlog?: PortalSeoBlogService;
+  /** Private product label for an independently deployed content portal. */
+  seoBlogApplicationName?: string;
   /** "Connect email" (0155). Composed whenever the identity command role is; it says plainly when it is switched off. */
   emailConnections?: Pick<EmailConnectionService, 'enabled' | 'available' | 'view' | 'connect' | 'continue' | 'check' | 'disconnect' | 'useExistingDomain' | 'eligibility'>
     & Partial<Pick<EmailConnectionService, 'repairBounceReporting' | 'entryState'>>;
@@ -2016,7 +2018,8 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
     await handleSeoBlog(req, res, url, { service: deps.seoBlog, identity: portalIdentity, requestId: resolvedRequestContext.requestId, sessionSecret: deps.sessionSecret, vaultReady: deps.seoBlogVaultReady === true,
       socialConnectHere: deps.sessionCookieName !== '__Host-r72_content' && deps.productProfile?.id === 'property_predator_growth', socialConnectHost: callbackOrigin,
       ...(deps.portalBaseUrl ? { publicOrigin: deps.portalBaseUrl } : {}),
-      ...(deps.sessionCookieName === '__Host-r72_content' ? { applicationName: 'Relaunch72 Content' } : {}) });
+      ...(deps.seoBlogApplicationName ? {applicationName:deps.seoBlogApplicationName}
+        : deps.sessionCookieName === '__Host-r72_content' ? { applicationName: 'Relaunch72 Content' } : {}) });
     return;
   }
   if (deps.kind === 'postgres' && (p === APPROVAL_QUEUE_ROUTE || p.startsWith(`${APPROVAL_QUEUE_ROUTE}/`) || p === CAMPAIGN_JOURNEY_ROUTE)) {

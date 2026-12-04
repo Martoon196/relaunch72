@@ -1,0 +1,46 @@
+# Separate Blueprint. This creates new resources and does not manage Growth HQ,
+# its database, app.relaunch72.com, or the payments sandbox.
+services:
+  - type: web
+    name: rl72-marketing
+    runtime: docker
+    dockerfilePath: ./Dockerfile.rl72-marketing
+    dockerContext: .
+    region: frankfurt
+    plan: 1c-2g
+    numInstances: 1
+    autoDeployTrigger: "off"
+    healthCheckPath: /ready
+    maxShutdownDelaySeconds: 60
+    preDeployCommand: node --import tsx orchestrator/src/marketing-app/install.ts
+    envVars:
+      - key: RL72_MARKETING_DB_HOST
+        fromDatabase:
+          name: rl72-marketing-db
+          property: host
+      - key: RL72_MARKETING_DB_PORT
+        fromDatabase:
+          name: rl72-marketing-db
+          property: port
+      - key: RL72_MARKETING_PROVISION_DATABASE_URL
+        fromDatabase:
+          name: rl72-marketing-db
+          property: connectionString
+      - key: RL72_MARKETING_DB_ROLE_KEY
+        generateValue: true
+      - key: RL72_MARKETING_SESSION_SECRET
+        generateValue: true
+      - key: RL72_MARKETING_ABUSE_SECRET
+        generateValue: true
+      - key: RL72_MARKETING_OWNER_EMAIL
+        sync: false
+      - key: RL72_MARKETING_FIRST_PASSWORD
+        sync: false
+databases:
+  - name: rl72-marketing-db
+    databaseName: rl72_marketing
+    postgresMajorVersion: "16"
+    region: frankfurt
+    plan: 0.1c-256mb
+    diskSizeGB: 5
+    ipAllowList: []

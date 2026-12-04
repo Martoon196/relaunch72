@@ -4,7 +4,7 @@ import type { VideoSourceRow } from '../creative-studio/media-video-source-pg-st
 import { csrfField, layout, type Shell } from './seo-blog-view.js';
 import { base, STYLE } from './creative-studio-view.js';
 const e=(v:unknown):string=>String(v??'').replace(/[&<>"']/gu,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
-export function creativeVideoSourcesPage(shell:Shell,sources:readonly VideoSourceRow[],commandId:string):string {
+export function creativeVideoSourcesPage(shell:Shell,sources:readonly VideoSourceRow[],commandId:string,options:{ownedOnly?:boolean}={}):string {
   const listings=sources.map(s=>{
     const status=s.state==='verified_technical'?'Ready to edit':
       s.state==='rejected'?'Could not read this video. Export it as an MP4 at 1080p or lower and upload it again.':
@@ -25,10 +25,10 @@ export function creativeVideoSourcesPage(shell:Shell,sources:readonly VideoSourc
     +'<section class="card"><h2>Upload footage (20 MB maximum)</h2><p>Choose an MP4 up to 1080p. If your editor asks for an encoding option, choose H.264. For new iPhone recordings, open Settings › Camera › Formats and choose Most Compatible. Export existing footage as MP4 first. Library limit: 50 uploads or 200 MB.</p>'
     +'<form method="post" enctype="multipart/form-data" action="'+base(shell)+'/sources">'+csrfField(shell.csrf)
     +'<input type="hidden" name="commandId" value="'+e(commandId)+'">'
-    +'<label>MP4 video <input type="file" name="video" accept=".mp4" required></label>'
+    +'<label>MP4 video <input type="file" name="'+(options.ownedOnly?'file':'video')+'" accept=".mp4,video/mp4" required></label>'
     +'<label>Rights<select name="rights" required><option value="owned">I own this footage</option>'
-    +'<option value="licensed">I hold a licence for this footage</option></select></label>'
-    +'<label>Licence document (required if licensed)<input type="file" name="licenceEvidence" accept=".pdf,.txt,.png,.jpg,.jpeg"></label>'
+    +(options.ownedOnly?'':'<option value="licensed">I hold a licence for this footage</option>')+'</select></label>'
+    +(options.ownedOnly?'':'<label>Licence document (required if licensed)<input type="file" name="licenceEvidence" accept=".pdf,.txt,.png,.jpg,.jpeg"></label>')
     +'<label><input type="checkbox" name="rightsConfirmed" value="1" required> I am authorised to store and use this source.</label>'
     +'<button type="submit">Upload private video</button></form></section>'
     +'<section class="card"><h2>Saved sources ('+sources.length+')</h2>'
