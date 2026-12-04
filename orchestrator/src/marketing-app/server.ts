@@ -98,6 +98,7 @@ export async function startMarketing(env:NodeJS.ProcessEnv):Promise<void> {
   const deps:PostgresPortalDeps={
     kind:'postgres',auth:ownerAuth,crm:platform.crm,seoBlog:platform.seoBlog,abuse:platform.abuse,
     sessionSecret:secret,secure:production,abuseHashSecret:abuseSecret,portalBaseUrl:origin.origin,
+    authFormReferrerPolicy:'same-origin',
     productProfile:profile,seoBlogApplicationName:'RL72 Marketing',
     requestContext:createPortalRequestContextResolver({
       hashSecret:abuseSecret,proxyMode:production?'render':'direct',

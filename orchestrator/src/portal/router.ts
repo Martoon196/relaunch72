@@ -477,6 +477,8 @@ interface PortalCommonDeps {
   secure: boolean;
   sessionCookieName?: 'r72_portal' | '__Host-mhp_session' | '__Host-r72_content';
   loginCsrfCookieName?: 'r72_login_csrf' | '__Host-r72_content_login_csrf';
+  /** Auth forms behind a strict Origin check must retain their same-origin Origin. */
+  authFormReferrerPolicy?: 'same-origin';
   /** Brand membership guard runs before any authenticated application route. */
   authorizeMemberRequest?: (input: {
     sessionToken: string;
@@ -772,7 +774,7 @@ function sendJson(
 
 /** Native central forms must retain their same-origin Origin; other hosts keep their existing policy. */
 function nativeAuthReferrerPolicy(deps: PortalDeps): 'same-origin' | 'no-referrer' {
-  return deps.sessionCookieName === '__Host-r72_content' ? 'same-origin' : 'no-referrer';
+  return deps.authFormReferrerPolicy ?? (deps.sessionCookieName === '__Host-r72_content' ? 'same-origin' : 'no-referrer');
 }
 
 function sendLoginPage(
