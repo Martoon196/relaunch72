@@ -40,6 +40,7 @@ import { composeLeadRelayCrmFeed, type LeadRelayCrmFeed } from '../integrations/
 import { createKpukBriefIntake, loadKpukBriefIntakeConfig, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
 import { createPgCrmTransactionRunner } from '../crm-pg/repository.js';
 import { createHnhLeadIntake, loadHnhLeadConfig, type HnhLeadIntake } from '../integrations/hnh-leads/intake.js';
+import { createHtoIntake, loadHtoIntakeConfig, type HtoIntake } from '../integrations/hto/intake.js';
 import { createWordPressLeadIntake, loadWordPressLeadConfig, type WordPressLeadIntake } from '../integrations/wordpress-leads/intake.js';
 import { createGroupHqWebinarsReadMount } from '../integrations/group-hq-crm/webinars.js';
 import { GroupHqHandoff, loadGroupHqSsoConfig } from './group-hq-sso.js';
@@ -223,6 +224,7 @@ export interface PgPortalPlatform {
   kpukBriefIntake?: KpukBriefIntake;
   wordPressLeadIntake?: WordPressLeadIntake;
   hnhLeadIntake?: HnhLeadIntake;
+  htoIntake?: HtoIntake;
   /** LeadRelay enquiries and call results copied into the brand CRM (started by the server; inert unless enabled). */
   leadrelayFeed?: LeadRelayCrmFeed;
   groupHqWebinars?: ReturnType<typeof createGroupHqWebinarsReadMount>;
@@ -1579,6 +1581,13 @@ export async function buildPgPortalPlatform(
     } catch {
       console.warn('Hello New Home lead intake configuration is incomplete or invalid.');
     }
+    let htoIntake: HtoIntake | undefined;
+    try {
+      const htoConfig = loadHtoIntakeConfig(env, inboxConfig);
+      if (htoConfig) htoIntake = createHtoIntake(htoConfig, createPgCrmTransactionRunner(commandPool));
+    } catch {
+      console.warn('Help the Orphans intake configuration is incomplete or invalid.');
+    }
     const auth = new PgPortalAuthService({ readPool: webPool, commandPool: identityPool });
     const crm = createPgPortalCrmService({
       webPool,
@@ -1639,6 +1648,7 @@ export async function buildPgPortalPlatform(
       kpukBriefIntake,
       wordPressLeadIntake,
       hnhLeadIntake,
+      htoIntake,
       leadrelayFeed,
       groupHqWebinars,
       groupHqSso,

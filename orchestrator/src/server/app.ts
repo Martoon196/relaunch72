@@ -33,6 +33,7 @@ import { oneOffCheckoutBlockers, subscriptionCheckoutBlockers } from './readines
 import { canonicalIntake } from '../intake/canonical.js';
 import { KPUK_BRIEF_INTAKE_PATH, KPUK_BRIEF_MAX_BYTES, type KpukBriefIntake } from '../integrations/kpuk-brief/intake.js';
 import { HNH_LEAD_INTAKE_PATH, type HnhLeadIntake } from '../integrations/hnh-leads/intake.js';
+import { HTO_INTAKE_PATH, type HtoIntake } from '../integrations/hto/intake.js';
 import { WORDPRESS_LEAD_INTAKE_PATH, type WordPressLeadIntake } from '../integrations/wordpress-leads/intake.js';
 import {
   PROPERTY_PREDATOR_EXTERNAL_EVENT_PATH,
@@ -94,6 +95,7 @@ export interface AppDeps {
   kpukBriefIntake?: KpukBriefIntake;
   wordPressLeadIntake?: WordPressLeadIntake;
   hnhLeadIntake?: HnhLeadIntake;
+  htoIntake?: HtoIntake;
   /** Founder-only webinar listing for Group HQ's Webinars section (same bearer token as the CRM read bridge). */
   groupHqWebinars?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> };
   /** Signed unsubscribe for PP follow-up emails (0152); absent until the run store is composed. */
@@ -347,15 +349,16 @@ export function createApp(deps: AppDeps) {
 
     const isWordPressLead = url.pathname === WORDPRESS_LEAD_INTAKE_PATH;
     const isHnhLead = url.pathname === HNH_LEAD_INTAKE_PATH;
-    if (url.pathname === KPUK_BRIEF_INTAKE_PATH || isWordPressLead || isHnhLead) {
+    const isHto = url.pathname === HTO_INTAKE_PATH;
+    if (url.pathname === KPUK_BRIEF_INTAKE_PATH || isWordPressLead || isHnhLead || isHto) {
       res.setHeader('Cache-Control', 'no-store');
-      const intake = isHnhLead ? deps.hnhLeadIntake : isWordPressLead ? deps.wordPressLeadIntake : deps.kpukBriefIntake;
+      const intake = isHto ? deps.htoIntake : isHnhLead ? deps.hnhLeadIntake : isWordPressLead ? deps.wordPressLeadIntake : deps.kpukBriefIntake;
       if (!intake || req.method !== 'POST' || url.search) return send(res, 404, { error: 'not_found' });
       if (activePortalRequests >= portalMaxConcurrentRequests) return sendPortalRuntimeStatus(res, 429);
       activePortalRequests += 1;
       try {
         const body = await readBody(req, KPUK_BRIEF_MAX_BYTES);
-        const prefix = isHnhLead ? 'x-hnh-lead' : isWordPressLead ? 'x-r72-lead' : 'x-kpuk';
+        const prefix = isHto ? 'x-hto' : isHnhLead ? 'x-hnh-lead' : isWordPressLead ? 'x-r72-lead' : 'x-kpuk';
         const result = await intake.receive(req.headers[`${prefix}-timestamp`], req.headers[`${prefix}-signature`], body);
         send(res, result.status, result.body);
       } catch (error) {

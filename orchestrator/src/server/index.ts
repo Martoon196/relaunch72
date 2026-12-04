@@ -1005,6 +1005,7 @@ async function main(): Promise<void> {
     kpukBriefIntake: postgresPortal?.kpukBriefIntake,
     wordPressLeadIntake: postgresPortal?.wordPressLeadIntake,
     hnhLeadIntake: postgresPortal?.hnhLeadIntake,
+    htoIntake: postgresPortal?.htoIntake,
     groupHqWebinars: postgresPortal?.groupHqWebinars,
     ppFollowupUnsubscribe: postgresPortal?.ppFollowup ? { secret: cfg.sessionSecret, unsubscriber: postgresPortal.ppFollowup.unsubscriber } : undefined,
     operator: postgresPortal?.operator && portal?.kind === 'postgres'
