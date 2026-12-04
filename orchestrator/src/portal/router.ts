@@ -6,7 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { handleLeadRelay, panelSource, panelCss, panelBoot, builderSource, builderCss, providerSource, providerCss, trainingSource, trainingCss, voiceSource, voiceCss, agentSettingsSource, agentSettingsCss, websiteChatSource, websiteChatCss } from '../integrations/leadrelay/mount.js';
-import { InvestorService, INVESTOR_ROUTE, InvestorError, investorFailure } from './investor-service.js';
+import { InvestorService, INVESTOR_ROUTE, InvestorError, investorFailure, investorUuid } from './investor-service.js';
 import { investorPage, investorProfile } from './investor-view.js';
 import { investorEmailPage } from './investor-email-centre.js';
 import { INVESTOR_CLIENT_SOURCE } from './investor-client.js';
@@ -2543,6 +2543,7 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
     if (p === INVESTOR_ROUTE+'/client.js' && method === 'GET') return sendJavaScript(res,INVESTOR_CLIENT_SOURCE,'private, no-store');
     const service=deps.investors, identity=crmIdentity(sessionToken,deps);
     let message: string | undefined, setupPath: string | null = null;
+    let requirementsContact: string | undefined, requirementsAttempt: URLSearchParams | undefined;
     try {
       if(p===INVESTOR_ROUTE+'/email'||p.startsWith(INVESTOR_ROUTE+'/email/')) {
         const mail=deps.investorMail;
@@ -2589,7 +2590,7 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
         return sendHtml(res,200,investorSitePage({slug:site.slug,headline:site.headline,introduction:site.introduction,locations:site.locations,contactEmail:site.contact_email,privacyUrl:site.privacy_url,brandName:business.brandName,accentColor:business.accentColor},'',true),undefined,{'cache-control':'no-store'});
       }
       if (method === 'POST') {
-        const form=await readForm(req,16*1024);
+        const form=await readForm(req,p===INVESTOR_ROUTE+'/requirements' ? 64*1024 : 16*1024);
         if (!verifyPortalCsrf(deps.sessionSecret,sessionToken,form._csrf)) throw new InvestorError(403,'Refresh this page before saving. Your workspace may have changed.');
         if(p===INVESTOR_ROUTE+'/switch') {
           const token=await service.switchWorkspace(identity,form.workspaceId ?? '');
@@ -2612,15 +2613,25 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
           setupPath=path?new URL(path,deps.portalBaseUrl).toString():null;
           message='Access updated. No payment was collected and no email was sent.';
         }
-        else if(p===INVESTOR_ROUTE+'/requirements') { await service.saveRequirements(identity,form); message='Investor requirements saved.'; }
+        else if(p===INVESTOR_ROUTE+'/requirements') {
+          requirementsContact=investorUuid(form.contactId ?? '');
+          try {
+            await service.saveRequirements(identity,form);
+            message='Consultation saved.';
+          } catch (error) {
+            if (!(error instanceof InvestorError) || error.status !== 400) throw error;
+            requirementsAttempt=new URLSearchParams(form);
+            message=error.message;
+          }
+        }
         else if(p===INVESTOR_ROUTE+'/site') {await service.saveSite(identity,form);message=form.publish==='yes'?'Website published. Enquiries will be saved to this business’s investor records.':'Website saved as a private draft.';}
         else throw new InvestorError(404,'Investor action not found.');
       } else if(method!=='GET' || p!==INVESTOR_ROUTE) throw new InvestorError(405,'Use the controls on Investor Desk.');
       const programme=await service.snapshot(identity);
       const current=programme.businesses.find(b=>b.workspaceId===programme.selectedWorkspaceId);
-      const contact=new URL(req.url ?? INVESTOR_ROUTE,'http://localhost').searchParams.get('contact');
+      const contact=requirementsContact ?? url.searchParams.get('contact');
       const requirements=contact?await service.requirements(identity,contact):undefined;
-      const parts=current?await Promise.all([
+      const parts=current&&!requirements?await Promise.all([
         deps.crm.snapshot(identity,{section:'contacts'}),
         deps.crm.snapshot(identity,{section:'pipeline'}),
         deps.crm.snapshot(identity,{section:'tasks',filter:'open'}),
@@ -2629,13 +2640,13 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
       // Setup links use the trusted deployment origin, never the request Host.
       const view=p.includes('/mail/')||p.endsWith('/branding')||p.endsWith('/site')?'settings':p.endsWith('/access')||p.endsWith('/create')?'programme':url.searchParams.get('view')??'today';
       const hasEnquirySite=current&&(current.productProfileId!=='martin_howard_property'||current.features?.enquirySite===true);
-      const site=hasEnquirySite&&['settings','forms','today'].includes(view)?await service.site(identity):undefined;
+      const site=!requirements&&hasEnquirySite&&['settings','forms','today'].includes(view)?await service.site(identity):undefined;
       const offer=(url.searchParams.get('offer')??'Your property guide').trim();
       if(view==='forms'&&(offer.length<2||offer.length>100||/[\u0000-\u001f\u007f]/.test(offer)))throw new InvestorError(400,'Use a resource name between 2 and 100 characters.');
       const mhpBusiness=deps.productProfile?.id==='martin_howard_property';
       const mail=current&&((!mhpBusiness&&view==='settings')||(mhpBusiness&&current.features?.emailWorkflow===true&&(view==='settings'||view==='today')))
         ? await deps.investorMail?.snapshot(identity):undefined;
-      return sendHtml(res,200,investorPage({programme,csrf:portalCsrfToken(deps.sessionSecret,sessionToken),email:portalIdentity.userEmail,crm,requirements,message,setupPath,view,site,offer,siteOrigin:deps.portalBaseUrl,mail,productProfile:deps.productProfile}),undefined,{'cache-control':'no-store','referrer-policy':'no-referrer'});
+      return sendHtml(res,requirementsAttempt ? 400 : 200,investorPage({programme,csrf:portalCsrfToken(deps.sessionSecret,sessionToken),email:portalIdentity.userEmail,crm,requirements,requirementsAttempt,message,error:Boolean(requirementsAttempt),setupPath,view,site,offer,siteOrigin:deps.portalBaseUrl,mail,productProfile:deps.productProfile}),undefined,{'cache-control':'no-store','referrer-policy':'no-referrer'});
     } catch(error) {
       const failure=investorFailure(error);
       return sendHtml(res,failure.status,portalStatusPage(deps,sessionToken,{title:'Investor Desk',message:failure.message,active:'crm',backHref:INVESTOR_ROUTE,backLabel:'Return to Investor Desk'}));

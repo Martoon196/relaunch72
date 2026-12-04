@@ -162,7 +162,7 @@ export interface PipelinePageOptions extends CrmMutationContext {
   cardActionsAvailable?: boolean;
   assignees?: readonly PortalCrmAssignee[];
   cursor?: string;
-  investorDetails?: Readonly<Record<string,{capital:string;interests:string;locations?:string;timeframe?:string}>>;
+  investorDetails?: Readonly<Record<string,{capital:string;interests:string;locations?:string;timeframe?:string;criteriaStatus?:'recorded'|'partial'|'needed'}>>;
 }
 
 export interface TasksPageOptions extends CrmMutationContext {
@@ -612,8 +612,9 @@ function opportunityCard(opportunity: CrmOpportunityView, stages: readonly CrmSt
   const capital = brief(details?.capital);
   const interests = brief(details?.interests);
   const criteriaFields = [details?.capital, details?.interests, details?.locations, details?.timeframe];
-  const criteria = !details ? '' : criteriaFields.every(value => value?.trim()) ? '<span class="crm-criteria-status recorded">Criteria recorded</span>'
-    : criteriaFields.some(value => value?.trim()) ? '<span class="crm-criteria-status partial">Partial criteria</span>'
+  const criteriaStatus = details?.criteriaStatus ?? (criteriaFields.every(value => value?.trim()) ? 'recorded' : criteriaFields.some(value => value?.trim()) ? 'partial' : 'needed');
+  const criteria = !details ? '' : criteriaStatus === 'recorded' ? '<span class="crm-criteria-status recorded">Criteria recorded</span>'
+    : criteriaStatus === 'partial' ? '<span class="crm-criteria-status partial">Partial criteria</span>'
     : '<span class="crm-criteria-status">Criteria needed</span>';
   const finance = options.financeAvailable && workspace.canWrite && !investor && !options.mhpMarketingCards;
   const date = opportunity.nextTaskAt ? dateTime(opportunity.nextTaskAt, workspace.timezone) : '';
@@ -630,7 +631,7 @@ function opportunityCard(opportunity: CrmOpportunityView, stages: readonly CrmSt
     ${date || nextTask ? `<p class="crm-card-next${overdue ? ' overdue' : ''}">${icon('calendar')}<span><strong>${nextTask ? escapeHtml(nextTask) : 'Next follow-up'}</strong>${date ? `<small>${overdue ? 'Overdue · ' : ''}${date}</small>` : ''}</span></p>` : ''}
     <div class="crm-card-actions">${canMove ? opportunityMoveForm(opportunity, stages, options, index) : ''}${workspace.canWrite && ready ? pipelineActivityForms(opportunity, options, index, workspace.timezone) : ''}</div>
     ${!workspace.canWrite ? '<p class="crm-card-note">Read-only access · stage changes are unavailable.</p>' : !ready || !validVersion(opportunity.rowVersion) ? '<p class="crm-card-note">Refresh this page before moving this opportunity.</p>' : ''}
-    ${investor || finance ? `<nav class="crm-card-links" aria-label="${person} actions">${investor ? `<a href="/portal/investors?contact=${contactId}">Edit investor details</a>` : ''}${investor && options.conversationsAvailable ? `<a href="/portal/investors/email?contact=${contactId}#compose">Compose email</a>` : ''}${finance ? `<a href="${CRM_PORTAL_ROUTES.pipeline}/${encodeURIComponent(opportunity.id)}/finance">Indicative finance</a>` : ''}</nav>` : ''}
+    ${investor || finance ? `<nav class="crm-card-links" aria-label="${person} actions">${investor ? `<a href="/portal/investors?contact=${contactId}">Investor criteria</a>` : ''}${investor && options.conversationsAvailable ? `<a href="/portal/investors/email?contact=${contactId}#compose">Compose email</a>` : ''}${finance ? `<a href="${CRM_PORTAL_ROUTES.pipeline}/${encodeURIComponent(opportunity.id)}/finance">Indicative finance</a>` : ''}</nav>` : ''}
   </article>`;
 }
 

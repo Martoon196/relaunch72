@@ -32,7 +32,7 @@ test('MHP card uses recorded investor needs and preserves the server stage form'
 test('MHP card hides email action without the workflow entitlement',()=>{
   const html=renderCrmPipelineBody(snapshot,{csrfToken:'csrf-test',mhpInvestorCards:true});
   assert.doesNotMatch(html,/href="\/portal\/investors\/email\?contact=/);
-  assert.match(html,/Edit investor details/);
+  assert.match(html,/Investor criteria/);
 });
 
 test('shared CRM cards show ownership, movement and the same activity actions',()=>{
