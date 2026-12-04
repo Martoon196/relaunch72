@@ -525,3 +525,51 @@ test('a mounted degraded bridge remains open for an exact repair retry', async (
   assert.equal(retried.statusCode, 202);
   assert.equal(handled, 1);
 });
+
+test('a dedicated signup key shares the workspace and cannot send other event types', async () => {
+  const signupKey = 'pp-signups-test';
+  const signupSecret = Buffer.alloc(32, 0x6b);
+  const env = {
+    PROPERTY_PREDATOR_EXTERNAL_EVENTS_ENABLED: 'true',
+    PROPERTY_PREDATOR_EXTERNAL_EVENTS_KEY_ID: KEY_ID,
+    PROPERTY_PREDATOR_EXTERNAL_EVENTS_WORKSPACE_ID: WORKSPACE_ID,
+    PROPERTY_PREDATOR_EXTERNAL_EVENTS_HMAC_SECRET_BASE64URL: SECRET.toString('base64url'),
+    PROPERTY_PREDATOR_SIGNUP_EVENTS_KEY_ID: signupKey,
+    PROPERTY_PREDATOR_SIGNUP_EVENTS_HMAC_SECRET_BASE64URL: signupSecret.toString('base64url'),
+  };
+  const config = loadPropertyPredatorExternalEventConfig(env);
+  assert.equal(config.binding?.keyId, KEY_ID);
+  assert.equal(config.signupBinding?.workspaceId, WORKSPACE_ID);
+  const bad = loadPropertyPredatorExternalEventConfig({
+    ...env, PROPERTY_PREDATOR_SIGNUP_EVENTS_HMAC_SECRET_BASE64URL: SECRET.toString('base64url'),
+  });
+  assert.equal(bad.configurationReady, true);
+  assert.equal(bad.signupBinding, undefined);
+  let accepted = 0;
+  const store = { async record() { accepted++; return { disposition: 'projected' as const, replayed: false }; } };
+  const handle = createPropertyPredatorExternalEventHandler({ production: false, bindings: [
+    { keyId: KEY_ID, sharedSecret: SECRET, store },
+    { keyId: config.signupBinding!.keyId, sharedSecret: config.signupBinding!.sharedSecret, store,
+      allowedTypes: ['identity.account.created', 'affiliate.referral.attributed'] },
+  ] });
+  const withSignupKey = (body: Uint8Array) => {
+    const headers = signedHeaders(body);
+    const signature = createHmac('sha256', signupSecret).update(headers['x-r72-timestamp']!).update('.').update(body).digest('hex');
+    return { ...headers, 'x-r72-key-id': signupKey, 'x-r72-signature': `v1=${signature}` };
+  };
+  const account = eventBody();
+  const signupResponse = response();
+  await handle(request(account, withSignupKey(account)), signupResponse);
+  assert.equal(signupResponse.statusCode, 202);
+  const consentEvent = eventBody({
+    type: 'privacy.consent.updated',
+    data: { purpose: 'property_predator_marketing', channel: 'email', state: 'withdrawn', source: 'unsubscribe' },
+  });
+  const forbidden = response();
+  await handle(request(consentEvent, withSignupKey(consentEvent)), forbidden);
+  assert.equal(forbidden.statusCode, 403);
+  const original = response();
+  await handle(request(consentEvent, signedHeaders(consentEvent)), original);
+  assert.equal(original.statusCode, 202);
+  assert.equal(accepted, 2);
+});

@@ -258,6 +258,8 @@ async function main(): Promise<void> {
   }
   const stripe = cfg.secretKey ? (makeStripe(cfg.secretKey) as unknown as StripeLike) : unconfiguredStripe();
   const externalEventConfig = loadPropertyPredatorExternalEventConfig(process.env);
+  if ((process.env.PROPERTY_PREDATOR_SIGNUP_EVENTS_KEY_ID || process.env.PROPERTY_PREDATOR_SIGNUP_EVENTS_HMAC_SECRET_BASE64URL)
+      && !externalEventConfig.signupBinding) console.warn('Property Predator signup-event credential did not compose.');
   let externalEventCommandPool:
     ReturnType<typeof createExternalEventCommandDatabasePool> | undefined;
   let externalEventWebhookPool:
@@ -322,7 +324,12 @@ async function main(): Promise<void> {
           keyId: externalEventConfig.binding.keyId,
           sharedSecret: externalEventConfig.binding.sharedSecret,
           store,
-        }],
+        }, ...(externalEventConfig.signupBinding ? [{
+          keyId: externalEventConfig.signupBinding.keyId,
+          sharedSecret: externalEventConfig.signupBinding.sharedSecret,
+          store,
+          allowedTypes: ['identity.account.created', 'affiliate.referral.attributed'] as const,
+        }] : [])],
         onRuntimeAvailable: () => {
           runtimeHealth.ready = true;
           runtimeHealth.blockers = Object.freeze([]);
