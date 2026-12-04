@@ -15,7 +15,7 @@ import { GroupHqStaffCrm, StaffCrmError, createStaffCrmRunner, isStaffAction, re
 
 export const GROUP_HQ_INBOX_CRM_PATH = '/api/group-hq/inbox/crm';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const BRAND = /^(pp|mhp|kp|piuk|hnh|ordris|group)$/u;
+const BRAND = /^(pp|mhp|kp|piuk|hnh|ordris|group|hto)$/u;
 const CHANNEL = /^(facebook|instagram|linkedin|twitter|whatsapp|youtube|tiktok|email|sms)$/u;
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -64,10 +64,12 @@ export function loadInboxCrmConfig(env: NodeJS.ProcessEnv): InboxCrmConfig | und
   if (!raw && !secret) return undefined;
   if (secret.length < 32 || secret.length > 256) throw new Error('Inbox command credential is incomplete');
   const parsed: unknown = JSON.parse(raw);
-  if (!record(parsed) || !Object.keys(parsed).length || Object.keys(parsed).length > 7) throw new Error('Inbox scope configuration is invalid');
+  if (!record(parsed) || !Object.keys(parsed).length || Object.keys(parsed).length > 8) throw new Error('Inbox scope configuration is invalid');
   const hnh = env.R72_GROUP_HQ_HNH_INBOX_SCOPE?.trim();
   const entries = Object.entries(parsed);
   if (hnh && !Object.hasOwn(parsed, 'hnh')) entries.push(['hnh', JSON.parse(hnh)]);
+  const hto = env.R72_GROUP_HQ_HTO_INBOX_SCOPE?.trim();
+  if (hto && !Object.hasOwn(parsed, 'hto')) entries.push(['hto', JSON.parse(hto)]);
   const scopes: Record<string, InboxCrmScope> = {};
   const workspaces = new Set<string>();
   for (const [brand, value] of entries) {
