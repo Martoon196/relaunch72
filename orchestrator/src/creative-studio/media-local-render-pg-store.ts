@@ -17,6 +17,13 @@ import { VIDEO_PROBE_VERSION, type VideoProbe } from './media-source-probe.js';
 import { renderLocalVideo, LOCAL_RENDER_MAX_BYTES, LOCAL_RENDER_FFMPEG_VERSION,
   type LocalRenderOutput } from './media-local-render.js';
 
+const editErrors=new Map([
+ ['Timeline clips must last 1–120 seconds and stay within the uploaded video.',
+  'Timeline clips must last 1–120 seconds and stay within the uploaded video.'],
+ ['Videos can be up to five minutes long.','Videos can be up to five minutes long.'],
+ ['Invalid clip fields in timeline','This saved edit has invalid clip settings. Open the editor and save it again.'],
+ ['Invalid clip speed or volume','This saved edit has invalid clip settings. Open the editor and save it again.'],
+]);
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu;
 const SHA=/^[a-f0-9]{64}$/u;
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -64,7 +71,8 @@ export class PgLocalRenderOwner {
    if(code==='42501')throw new SeoBlogError(403,'Owner workspace or source rights could not be confirmed');
    if(code==='40001'||code==='23505')throw new SeoBlogError(409,'Local render command or timeline changed');
    if(code==='55000')throw new SeoBlogError(409,typeof (e as Error).message==='string'?(e as Error).message:'Choose the latest edit and a checked video.');
-   if(code==='22023'&&/Clips must|five minutes/.test((e as Error).message))throw new SeoBlogError(400,(e as Error).message);
+   const editError=code==='22023'&&e instanceof Error?editErrors.get(e.message):undefined;
+   if(editError)throw new SeoBlogError(400,editError);
    if(code==='22023'||code==='22P02'||code==='23514')
     throw new SeoBlogError(400,'Invalid source, rights or saved timeline revision');
    throw e;

@@ -284,7 +284,7 @@ test('real native render starts from exact owned, independently probed source an
    for(const clip of [{endMs:500},{endMs:9000},{endMs:121000},{speed:null},{speed:undefined},{caption:null}]){
     const project=randomUUID(),invalid={...plan,clips:[{...plan.clips[0]!,...clip}]},digest=sha(Buffer.from(JSON.stringify(invalid)));
     await admin.query('INSERT INTO app.creative_media_edit_projects(workspace_id,id,revision,source_id,source_sha256,plan,plan_sha256,created_by) VALUES($1,$2,1,$3,$4,$5,$6,$7)',[a.brand.id,project,upload.id,upload.sha256,JSON.stringify(invalid),digest,a.principal.userId]);
-    await assert.rejects(a.owner.enqueue({...enqueue,projectId:project,revision:1,jobId:randomUUID(),commandId:randomUUID(),planSha256:digest}),/within the uploaded video|invalid clip fields/iu);
+    await assert.rejects(a.owner.enqueue({...enqueue,projectId:project,revision:1,jobId:randomUUID(),commandId:randomUUID(),planSha256:digest}),/within the uploaded video|invalid clip settings/iu);
    }
   });
   await t.test('the SQL queue cap rejects a twenty-first outstanding render',async()=>{
