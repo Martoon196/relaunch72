@@ -6,6 +6,7 @@ import { assertDisposableTestDatabase, testDatabaseSkipReason } from './database
 import { GroupHqInboxCrmService, InboxCrmError, createInboxCrmRunner, type InboxCrmConfig } from '../../src/integrations/group-hq-crm/inbox.js';
 import { RecordingTestTransport, createStaffCrmRunner } from '../../src/integrations/group-hq-crm/staff.js';
 import { requestDatabaseContext } from '../../src/db/rls.js';
+import { CrmCommandService, createPgCrmReadService, createPgCrmTransactionRunner } from '../../src/crm-pg/index.js';
 
 /*
  * Two synthetic staff members work the same synthetic Prop Invest UK lead through the signed Group HQ CRM bridge, under
@@ -199,6 +200,21 @@ test('named staff: attribution, reassignment, brand scope, revocation, opt-outs 
       // Staff see only their own activity, whatever they ask for.
       const bobsOwn = await call(bob, 'piuk', 'staffActivity', { from: since, to: until, staffUserId: aliceId });
       assert.ok(bobsOwn.items.every((i: any) => i.actor.userId === bobId));
+
+      const crm = new CrmCommandService({ transactionRunner: createPgCrmTransactionRunner(rolePool('r72_crm_command')) });
+      const read = createPgCrmReadService(rolePool('r72_web'));
+      const context = requestDatabaseContext({ workspaceId: piuk, userId: bobId, requestId: key() });
+      const card = { contactId: lead, opportunityId: deal, commandKey: key() };
+      const conversation = { ...card, channel: 'phone', notes: 'Agreed the next step on the phone' };
+      assert.equal((await crm.logContactActivity(context, conversation)).disposition, 'applied');
+      assert.equal((await crm.logContactActivity(context, conversation)).disposition, 'replayed');
+      await crm.createTask(context, { ...card, title: 'Review the brief', assigneeUserId: owner });
+      await assert.rejects(crm.createTask(context, { ...card, commandKey: key(), title: 'Cannot assign', assigneeUserId: aliceId }));
+      const history = await read.loadContactActivity(context, lead);
+      assert.equal(history.filter(entry => entry.notes === conversation.notes && entry.actorName === 'Bob Staff').length, 1);
+      assert.ok(history.some(entry => entry.subject === 'Task added · Review the brief' && entry.actorName === 'Bob Staff' && entry.assigneeName === 'Founder'));
+      assert.ok(history.some(entry => entry.notes === 'Here is the investor brief we discussed.' && entry.actorName === 'Alice Staff'));
+      assert.deepEqual(await read.loadContactActivity(context, kpLead), []);
     } finally {
       try {
         await seed.query('SET ROLE r72_owner');

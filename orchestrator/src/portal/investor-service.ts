@@ -141,15 +141,16 @@ export class InvestorService {
       return r.rows[0] as InvestorRequirements;
     },{readOnly:true});
   }
-  async requirementSummaries(identity: PortalCrmRequestIdentity, contactIds: readonly string[]): Promise<Record<string,{capital:string;interests:string}>> {
+  async requirementSummaries(identity: PortalCrmRequestIdentity, contactIds: readonly string[]): Promise<Record<string,{capital:string;interests:string;locations:string;timeframe:string}>> {
     const ids=[...new Set(contactIds.map(investorUuid))];
     if(!ids.length)return {};
     const context=await this.context(identity);
     return withTransaction(this.readPool,context,async tx=>{
-      const rows=await tx.query<{id:string;capital:string;interests:string}>(`SELECT c.id::text AS id,COALESCE(r.capital_notes,'') AS capital,COALESCE(r.interests,'') AS interests
+      const rows=await tx.query<{id:string;capital:string;interests:string;locations:string;timeframe:string}>(`SELECT c.id::text AS id,COALESCE(r.capital_notes,'') AS capital,COALESCE(r.interests,'') AS interests,
+        COALESCE(r.locations,'') AS locations,COALESCE(r.timeframe,'') AS timeframe
         FROM app.contacts c LEFT JOIN app.investor_requirements r ON r.workspace_id=c.workspace_id AND r.contact_id=c.id
         WHERE c.workspace_id=app_private.current_workspace_id() AND c.id=ANY($1::uuid[]) AND c.deleted_at IS NULL`,[ids]);
-      return Object.fromEntries(rows.rows.map(row=>[row.id,{capital:row.capital,interests:row.interests}]));
+      return Object.fromEntries(rows.rows.map(({id,...requirements})=>[id,requirements]));
     },{readOnly:true});
   }
   async emailContactPoint(identity: PortalCrmRequestIdentity, contactId: string): Promise<string|null> {

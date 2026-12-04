@@ -22,7 +22,7 @@ export type MhpMemberRouteDecision = { allowed: true; workspacePresentation?: 'm
 const hash = (value: string): Buffer => createHash('sha256').update(value).digest();
 const validOpaqueToken = /^[A-Za-z0-9_-]{43}$/;
 const uuid = '[0-9a-fA-F-]{36}';
-const crmRoute = new RegExp(`^/portal/crm(?:/(?:contacts(?:/${uuid})?|leads|opportunities(?:/${uuid}/stage)?|tasks(?:/${uuid}/complete)?))?$`);
+const crmRoute = new RegExp(`^/portal/crm(?:/(?:contacts(?:/${uuid})?|leads|opportunities(?:/${uuid}/(?:stage|task|note|conversation))?|tasks(?:/${uuid}/complete)?))?$`);
 
 /** This allowlist is applied before a provider mount or shared portal handler. */
 export function authorizeMhpMemberRoute(access: MhpMemberAccess, request: { method: string; path: string }): MhpMemberRouteDecision {

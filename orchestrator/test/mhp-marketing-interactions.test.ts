@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { MHP_CRM_CLIENT_SOURCE } from '../src/mhp/crm-client.js';
+import { CRM_PIPELINE_CLIENT_SOURCE } from '../src/mhp/crm-client.js';
 
 test('existing card client handles marketing click, keyboard and drag through the saved stage form', () => {
   const handlers = new Map<string, (event: Record<string, unknown>) => void>();
@@ -17,8 +17,13 @@ test('existing card client handles marketing click, keyboard and drag through th
       return selector.split(',').some(item => item.startsWith('.') ? this.classes.has(item.slice(1)) : this.tag === item);
     }
     closest(selector: string): Element | null {
+      if (selector.startsWith('.crm-opportunity[data-opportunity-id]') && this === card && this.draggable) return this;
       if (selector === '.crm-stage-column[data-stage-id]' && this.classes.has('crm-stage-column') && this.dataset.stageId) return this;
       return this.matches(selector) ? this : this.parent?.closest(selector) ?? null;
+    }
+    querySelectorAll(selector: string): unknown {
+      if (this === card && selector === '.crm-move-form option') return select.options;
+      return [];
     }
     querySelector(selector: string): unknown {
       if (this === card && selector === '.crm-move-form') return form;
@@ -33,11 +38,14 @@ test('existing card client handles marketing click, keyboard and drag through th
   const link = new Element('a'); link.parent = card;
   const select = { options: [{ value: 'target-stage' }], value: '' };
   const button = {};
-  const form = { querySelector: (selector: string) => selector.startsWith('select') ? select : button,
+  const form = { elements: { target_stage_id: select }, querySelector: (selector: string) => selector.startsWith('select') ? select : button,
     requestSubmit: (actual: unknown) => { assert.equal(actual, button); submissions.push(select.value); } };
-  const board = { addEventListener: (name: string, handler: (event: Record<string, unknown>) => void) => handlers.set(name, handler),
-    querySelectorAll: () => [source, target].filter(stage => stage.classes.has('mhp-drop-target')) };
-  runInNewContext(MHP_CRM_CLIENT_SOURCE, { Element, document: { querySelector: () => board }, location: { assign: (url: string) => navigations.push(url) } });
+  const board = { getBoundingClientRect: () => ({ left: 0, right: 500 }), scrollLeft: 0 };
+  const content = { addEventListener: (name: string, handler: (event: Record<string, unknown>) => void) => handlers.set(name, handler),
+    querySelector: (selector: string) => selector === '.crm-board' ? board : null };
+  const page = { querySelector: (selector: string) => selector === '[data-crm-pipeline-content]' ? content : {} };
+  runInNewContext(CRM_PIPELINE_CLIENT_SOURCE, { Element, document: { querySelector: () => page },
+    window: { fetch() {}, getSelection: () => null }, location: { assign: (url: string) => navigations.push(url) } });
   const event = (target: Element, extra: Record<string, unknown> = {}) => ({ target, preventDefault() {}, ...extra });
   handlers.get('click')!(event(card));
   handlers.get('click')!(event(link));

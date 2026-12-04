@@ -77,6 +77,24 @@ export interface CreateTaskResult {
   rowVersion: number;
 }
 
+export const CRM_CONVERSATION_CHANNELS = {
+  phone: 'Phone', email: 'Email', whatsapp: 'WhatsApp', in_person: 'In person', other: 'Other',
+} as const;
+
+export interface LogContactActivityCommand {
+  commandKey: string;
+  contactId: string;
+  opportunityId: string;
+  /** A null channel represents a private CRM note. */
+  channel: string | null;
+  notes: string;
+}
+
+export interface LogContactActivityResult {
+  disposition: 'applied' | 'replayed';
+  activityId: string;
+}
+
 export interface CompleteTaskCommand {
   commandKey: string;
   taskId: string;

@@ -64,7 +64,7 @@ import { renderGrowthHomeBody } from './growth-home.js';
 import { renderLead360Body } from './lead-360-view.js';
 import { renderMhpContactBody } from '../mhp/contact-view.js';
 import { renderMhpCrmBody } from '../mhp/crm-view.js';
-import { MHP_CRM_CLIENT_SOURCE } from '../mhp/crm-client.js';
+import { CRM_PIPELINE_CLIENT_SOURCE } from '../mhp/crm-client.js';
 import { MHP_MARKETING_WORKSPACE_PROFILE } from './product-profile.js';
 import { marketingReturnControl } from '../mhp/marketing-workspace-view.js';
 import type { PortalFinanceDraftsService } from './finance-drafts-service.js';
@@ -255,6 +255,7 @@ import type { InboxConversationPage } from '../inbox-pg/types.js';
 import { RELAUNCH72_PRODUCT_PROFILE, type PortalProductProfile } from './product-profile.js';
 import {
   CRM_PORTAL_ROUTES,
+  renderCrmContactActivity,
   renderCrmContactsBody,
   renderCrmPipelineBody,
   renderCrmTasksBody,
@@ -658,6 +659,7 @@ export type PortalDeps = LegacyPortalDeps | PostgresPortalDeps;
 
 const DEFAULT_SETUP_THROTTLE = new InMemorySetupThrottle();
 const SETUP_FAILURE_MESSAGE = 'This setup link is invalid, expired or has already been used. Contact support.';
+const PORTAL_HTML_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 function sendHtml(res: ServerResponse, code: number, body: string, cookie?: string | string[], extra: Record<string, string> = {}): void {
   const headers: Record<string, string | string[]> = {
@@ -666,7 +668,7 @@ function sendHtml(res: ServerResponse, code: number, body: string, cookie?: stri
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    'content-security-policy': PORTAL_HTML_CSP,
     'permissions-policy': 'camera=(), microphone=(), geolocation=()',
   };
   if (cookie) headers['set-cookie'] = cookie;
@@ -953,9 +955,10 @@ function crmPage(
 }
 
 function sendCrmPage(res: ServerResponse, code: number, shell: Pick<CrmWorkspaceSnapshot, 'workspace'>,
-  body: string, deps: PortalDeps, csrfToken: string): void {
+  body: string, deps: PortalDeps, csrfToken: string, pipeline = false): void {
   sendHtml(res, code, crmPage(shell, body, deps, csrfToken), undefined, {
     'referrer-policy': crmPageReferrerPolicy(deps.productProfile),
+    ...(pipeline ? { 'content-security-policy': `${PORTAL_HTML_CSP}; connect-src 'self'` } : {}),
   });
 }
 
@@ -7248,7 +7251,8 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
           url.searchParams, deps.sessionSecret, sessionToken,
         ),
       })}`;
-      return sendCrmPage(res, 200, shell, body, deps, csrfToken);
+      const activity = deps.crm.contactActivity ? await deps.crm.contactActivity(identity, contactId) : null;
+      return sendCrmPage(res, 200, shell, body + (activity ? renderCrmContactActivity(activity, shell.workspace.timezone) : ''), deps, csrfToken);
     } catch {
       return sendHtml(res, 503, portalStatusPage(deps, sessionToken, {
         title: 'Lead 360 temporarily unavailable',
@@ -7303,8 +7307,8 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
     }
   }
 
-  if (deps.productProfile?.id === 'martin_howard_property' && p === '/portal/mhp-crm.js' && method === 'GET') {
-    return sendJavaScript(res, MHP_CRM_CLIENT_SOURCE, 'private, no-store');
+  if ((deps.crm && p === '/portal/crm/pipeline.js' || deps.productProfile?.id === 'martin_howard_property' && p === '/portal/mhp-crm.js') && method === 'GET') {
+    return sendJavaScript(res, CRM_PIPELINE_CLIENT_SOURCE, 'private, no-store');
   }
   if (deps.crm && method === 'GET' && [CRM_PORTAL_ROUTES.contacts, CRM_PORTAL_ROUTES.pipeline, CRM_PORTAL_ROUTES.tasks].includes(p as never)) {
     const identity = crmIdentity(sessionToken, deps);
@@ -7323,14 +7327,18 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
       const programme = mhpCrm && mhpInvestors ? await mhpInvestors.snapshot(identity).catch(() => null) : null;
       const currentBusiness = programme?.businesses.find(business => business.workspaceId === programme.selectedWorkspaceId);
       const conversationsAvailable = currentBusiness?.features?.emailWorkflow === true;
+      const pipelineSnapshot = currentBusiness?.features?.readOnly
+        ? { ...snapshot, workspace: { ...snapshot.workspace, canWrite: false } } : snapshot;
       const investorDetails = mhpPipeline && mhpInvestors
         ? await mhpInvestors.requirementSummaries(identity, snapshot.opportunities.map(opportunity => opportunity.contactId))
           .catch(() => ({}))
         : undefined;
+      const assignees = p === CRM_PORTAL_ROUTES.pipeline && pipelineSnapshot.workspace.canWrite && deps.crm.pipelineAssignees
+        ? await deps.crm.pipelineAssignees(identity) : undefined;
       const body = p === CRM_PORTAL_ROUTES.contacts
         ? renderCrmContactsBody(snapshot, { csrfToken, createLeadCommandKey: randomUUID(), notice })
         : p === CRM_PORTAL_ROUTES.pipeline
-          ? renderCrmPipelineBody(snapshot, { csrfToken, notice, financeAvailable: deps.kind === 'postgres' && Boolean(deps.financeDrafts), mhpInvestorCards: mhpPipeline, mhpMarketingCards: mhpMarketing, investorDetails, conversationsAvailable })
+          ? renderCrmPipelineBody(pipelineSnapshot, { csrfToken, notice, financeAvailable: deps.kind === 'postgres' && Boolean(deps.financeDrafts), mhpInvestorCards: mhpPipeline, mhpMarketingCards: mhpMarketing, investorDetails, conversationsAvailable, cardActionsAvailable: Boolean(deps.crm.addPipelineActivity), assignees, cursor: readRequest.section === 'pipeline' ? readRequest.cursor : undefined })
           : renderCrmTasksBody(snapshot, {
             csrfToken,
             notice,
@@ -7339,7 +7347,9 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
       const renderedBody = mhpCrm
         ? renderMhpCrmBody(body, p === CRM_PORTAL_ROUTES.contacts ? 'contacts' : p === CRM_PORTAL_ROUTES.pipeline ? 'pipeline' : 'tasks', conversationsAvailable, mhpMarketing)
         : body;
-      return sendCrmPage(res, 200, snapshot, renderedBody, deps, csrfToken);
+      const pipeline = p === CRM_PORTAL_ROUTES.pipeline;
+      const script = pipeline && !mhpCrm ? '<script defer src="/portal/crm/pipeline.js"></script>' : '';
+      return sendCrmPage(res, 200, snapshot, renderedBody + script, deps, csrfToken, pipeline);
     } catch (error) {
       if (error instanceof PortalCrmPageCursorError) {
         return sendHtml(res, 400, portalStatusPage(deps, sessionToken, {
@@ -7418,37 +7428,49 @@ export async function handlePortal(req: IncomingMessage, res: ServerResponse, de
     }
   }
 
-  const moveMatch = /^\/portal\/crm\/opportunities\/([^/]+)\/stage$/.exec(p);
-  if (deps.crm && moveMatch && method === 'POST') {
-    if (!CRM_OBJECT_ID.test(moveMatch[1]!)) return sendHtml(res, 404, portalStatusPage(deps, sessionToken, {
-      title: 'Opportunity not found', message: 'That opportunity address is not valid for this workspace.', active: 'crm', backHref: CRM_PORTAL_ROUTES.pipeline, backLabel: 'Return to pipeline',
-    }));
+  const pipelineAction = /^\/portal\/crm\/opportunities\/([^/]+)\/(stage|task|note|conversation)$/.exec(p);
+  if (deps.crm && pipelineAction && method === 'POST') {
+    const opportunityId = pipelineAction[1]!;
+    const action = pipelineAction[2]!;
+    const failure = (status: number, title: string, message: string) => sendHtml(res, status,
+      portalStatusPage(deps, sessionToken, { title, message, active: 'crm', backHref: CRM_PORTAL_ROUTES.pipeline, backLabel: 'Return to pipeline' }));
+    if (!CRM_OBJECT_ID.test(opportunityId)) return failure(404, 'Opportunity not found', 'That opportunity address is not valid for this workspace.');
+    if (action !== 'stage' && !deps.crm.addPipelineActivity) return failure(404, 'Action unavailable', 'This workspace does not support this pipeline action.');
     const form = await readForm(req);
     if (!verifyPortalCsrf(deps.sessionSecret, sessionToken, form._csrf)) {
-      return sendHtml(res, 403, portalStatusPage(deps, sessionToken, {
-        title: 'Refresh needed', message: 'The secure form token was invalid. No change was made.', active: 'crm', backHref: CRM_PORTAL_ROUTES.pipeline, backLabel: 'Return to pipeline',
-      }));
+      return failure(403, 'Refresh needed', 'The secure form token was invalid. No change was made.');
     }
+    const identity = crmIdentity(sessionToken, deps);
+    const card = { opportunityId, contactId: form.contact_id ?? '', commandKey: form.command_key ?? '' };
+    const returnParams = /^[A-Za-z0-9_.-]{1,2048}$/.test(form.return_cursor ?? '')
+      ? new URLSearchParams({ [CRM_PAGE_QUERY_KEY]: form.return_cursor! }) : undefined;
+    const redirectToBoard = (code: PortalCrmNoticeCode) => crmRedirect(res, CRM_PORTAL_ROUTES.pipeline, deps, sessionToken, code, 302, returnParams);
+    const notes = form.notes ?? '';
     try {
-      const outcome = await deps.crm.moveOpportunity(crmIdentity(sessionToken, deps), {
-        commandKey: form.command_key ?? '',
-        opportunityId: moveMatch[1]!,
-        targetStageId: form.target_stage_id ?? '',
-        expectedRowVersion: form.expected_version ?? '',
-      });
-      if (outcome.ok) return crmRedirect(res, CRM_PORTAL_ROUTES.pipeline, deps, sessionToken, outcome.disposition === 'replayed' ? 'replayed' : 'moved');
-      if (outcome.kind === 'conflict') return crmRedirect(res, CRM_PORTAL_ROUTES.pipeline, deps, sessionToken, 'conflict');
-      if (outcome.kind === 'not_found') return crmRedirect(res, CRM_PORTAL_ROUTES.pipeline, deps, sessionToken, 'missing');
-      return sendHtml(res, outcome.kind === 'forbidden' ? 403 : outcome.kind === 'unavailable' ? 503 : 400,
-        portalStatusPage(deps, sessionToken, {
-          title: 'Stage was not changed',
-          message: outcome.kind === 'validation' ? 'Check the submitted values and refresh the pipeline.' : outcome.message,
-          active: 'crm', backHref: CRM_PORTAL_ROUTES.pipeline, backLabel: 'Return to pipeline',
-        }));
+      let outcome: PortalCrmMutationOutcome;
+      let saved: PortalCrmNoticeCode;
+      if (action === 'stage') {
+        outcome = await deps.crm.moveOpportunity(identity, {
+          commandKey: card.commandKey, opportunityId, targetStageId: form.target_stage_id ?? '', expectedRowVersion: form.expected_version ?? '',
+        });
+        saved = 'moved';
+      } else if (action === 'task') {
+        outcome = await deps.crm.addPipelineActivity!(identity, { ...card, kind: 'task', title: form.title ?? '', due: form.due ?? '', assignee: form.assignee ?? '', notes });
+        saved = 'task_added';
+      } else if (action === 'conversation') {
+        outcome = await deps.crm.addPipelineActivity!(identity, { ...card, kind: 'conversation', channel: form.channel ?? '', notes });
+        saved = 'conversation_logged';
+      } else {
+        outcome = await deps.crm.addPipelineActivity!(identity, { ...card, kind: 'note', notes });
+        saved = 'note_added';
+      }
+      if (outcome.ok) return redirectToBoard(outcome.disposition === 'replayed' ? 'replayed' : saved);
+      if (outcome.kind === 'conflict') return redirectToBoard('conflict');
+      if (outcome.kind === 'not_found') return redirectToBoard('missing');
+      return failure(outcome.kind === 'forbidden' ? 403 : outcome.kind === 'unavailable' ? 503 : 400,
+        action === 'stage' ? 'Stage was not changed' : 'Action was not saved', outcome.message);
     } catch {
-      return sendHtml(res, 503, portalStatusPage(deps, sessionToken, {
-        title: 'CRM temporarily unavailable', message: 'The stage was not changed.', active: 'crm', backHref: CRM_PORTAL_ROUTES.pipeline, backLabel: 'Return to pipeline',
-      }));
+      return failure(503, 'CRM temporarily unavailable', 'Saving this change could not be confirmed. Return to the pipeline and check the record.');
     }
   }
 

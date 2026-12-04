@@ -252,10 +252,9 @@ test('pipeline uses accessible server-rendered move forms with concurrency and C
   assert.match(html, /name="command_key" value="move-opp-4"/);
   assert.match(html, /name="expected_version" value="4"/);
   assert.match(html, /<time datetime="2026-09-30">30 Sept 2026<\/time>/);
-  assert.match(html, /no contact is notified/);
-  assert.match(html, /focus the board and use arrow keys/);
-  assert.match(html, /there is no pretend drag and drop/);
-  assert.doesNotMatch(html, /\sdraggable=|ondrag|onclick=|role="button"/i);
+  assert.match(html, /Drag a card to another stage/);
+  assert.match(html, /draggable="true"/);
+  assert.doesNotMatch(html, /ondrag|onclick=|role="button"/i);
   assert.doesNotMatch(html, /Stage updated successfully|Contact notified/i);
 });
 
@@ -377,9 +376,9 @@ test('CRM bodies use responsive and forced-colour hooks without scripted fake in
     assert.match(html, /<style data-relaunch72-crm>/);
     assert.match(html, /@media\(max-width:640px\)/);
     assert.match(html, /@media\(forced-colors:active\)/);
-    assert.doesNotMatch(html, /<script|javascript:|onclick=|onchange=|\sdraggable=/i);
+    assert.doesNotMatch(html, /<script|javascript:|onclick=|onchange=/i);
     assert.doesNotMatch(html, /href="#"/);
   }
   assert.doesNotMatch(contacts, /\.crm-create-panel\{order:-1\}/);
-  assert.match(pipeline, /\.crm-board\{grid-auto-columns:minmax\(270px,82vw\)\}/);
+  assert.match(pipeline, /\.crm-board\{grid-auto-columns:minmax\(215px,74vw\)\}/);
 });

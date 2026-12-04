@@ -46,6 +46,34 @@ export interface PortalCompleteTaskInput {
   expectedRowVersion: string;
 }
 
+export interface PortalPipelineCardInput {
+  commandKey: string;
+  contactId: string;
+  opportunityId: string;
+}
+
+export type PortalPipelineActivityInput = PortalPipelineCardInput & (
+  | { kind: 'task'; title: string; due: string; assignee: string; notes: string }
+  | { kind: 'conversation'; channel: string; notes: string }
+  | { kind: 'note'; notes: string }
+);
+
+export interface PortalContactActivity {
+  subject: string;
+  notes: string | null;
+  at: string;
+  actorName: string | null;
+  assigneeName: string | null;
+  channel: string | null;
+  status: string | null;
+  direction: string | null;
+}
+
+export interface PortalCrmAssignee {
+  id: string;
+  name: string;
+}
+
 export type PortalCrmMutationOutcome =
   | { ok: true; disposition: 'applied' | 'replayed' }
   | {
@@ -111,12 +139,15 @@ export interface PortalCrmService {
   ): Promise<PortalJourneyBoardSnapshot | null>;
   createLead(identity: PortalCrmRequestIdentity, input: PortalCreateLeadInput): Promise<PortalCrmMutationOutcome>;
   moveOpportunity(identity: PortalCrmRequestIdentity, input: PortalMoveOpportunityInput): Promise<PortalCrmMutationOutcome>;
+  addPipelineActivity?(identity: PortalCrmRequestIdentity, input: PortalPipelineActivityInput): Promise<PortalCrmMutationOutcome>;
+  contactActivity?(identity: PortalCrmRequestIdentity, contactId: string): Promise<readonly PortalContactActivity[]>;
+  pipelineAssignees?(identity: PortalCrmRequestIdentity): Promise<readonly PortalCrmAssignee[]>;
   completeTask(identity: PortalCrmRequestIdentity, input: PortalCompleteTaskInput): Promise<PortalCrmMutationOutcome>;
 }
 
-export type PortalCrmNoticeCode = 'created' | 'moved' | 'completed' | 'replayed' | 'conflict' | 'missing';
+export type PortalCrmNoticeCode = 'created' | 'moved' | 'completed' | 'task_added' | 'conversation_logged' | 'note_added' | 'replayed' | 'conflict' | 'missing';
 
-const NOTICE_CODES = new Set<PortalCrmNoticeCode>(['created', 'moved', 'completed', 'replayed', 'conflict', 'missing']);
+const NOTICE_CODES = new Set<PortalCrmNoticeCode>(['created', 'moved', 'completed', 'task_added', 'conversation_logged', 'note_added', 'replayed', 'conflict', 'missing']);
 const NOTICE_CONTEXT = 'relaunch72:portal-crm-notice:v1\0';
 
 function noticeMac(secret: string, sessionToken: string, code: PortalCrmNoticeCode): string {
@@ -157,6 +188,9 @@ export function crmNoticeFromQuery(query: URLSearchParams, secret: string, sessi
   if (code === 'completed') {
     return { kind: 'success', title: 'Task completed', message: 'The task completion was saved to the CRM timeline. No external action was triggered.' };
   }
+  if (code === 'task_added') return { kind: 'success', title: 'Task added', message: 'The follow-up is on this deal.' };
+  if (code === 'conversation_logged') return { kind: 'success', title: 'Conversation logged', message: 'Your notes are saved on the contact record.' };
+  if (code === 'note_added') return { kind: 'success', title: 'Note added', message: 'Your note is saved on the contact record.' };
   if (code === 'replayed') {
     return { kind: 'info', title: 'Already saved', message: 'This command had already completed, so Relaunch72 returned its saved result without applying it twice.' };
   }

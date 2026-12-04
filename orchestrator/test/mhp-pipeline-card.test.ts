@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Script } from 'node:vm';
 import { renderCrmPipelineBody, type CrmWorkspaceSnapshot } from '../src/portal/crm-views.js';
-import { MHP_CRM_CLIENT_SOURCE } from '../src/mhp/crm-client.js';
+import { CRM_PIPELINE_CLIENT_SOURCE } from '../src/mhp/crm-client.js';
 
 const contactId='21111111-1111-4111-8111-111111111111';
 const firstStage='31111111-1111-4111-8111-111111111111';
@@ -17,8 +17,8 @@ const snapshot:CrmWorkspaceSnapshot={
 
 test('MHP card uses recorded investor needs and preserves the server stage form',()=>{
   const html=renderCrmPipelineBody(snapshot,{csrfToken:'csrf-test',mhpInvestorCards:true,conversationsAvailable:true,investorDetails:{[contactId]:{capital:'£150k available',interests:'BRR and HMOs'}}});
-  assert.match(html,/Available capital<\/span><strong>£150k available/);
-  assert.match(html,/Interested in<\/span><strong>BRR and HMOs/);
+  assert.match(html,/Available capital<\/strong> £150k available/);
+  assert.match(html,/Interested in<\/strong> BRR and HMOs/);
   assert.doesNotMatch(html,/<span>Owner<\/span>/);
   assert.match(html,/data-stage-id="32222222-2222-4222-8222-222222222222"/);
   assert.match(html,/data-opportunity-id="41111111-1111-4111-8111-111111111111"/);
@@ -35,11 +35,18 @@ test('MHP card hides email action without the workflow entitlement',()=>{
   assert.match(html,/Edit investor details/);
 });
 
-test('shared CRM remains form-driven and shows its original owner tile',()=>{
-  const html=renderCrmPipelineBody(snapshot,{csrfToken:'csrf-test'});
-  assert.match(html,/<span>Owner<\/span>/);
-  assert.doesNotMatch(html,/mhp-investor-card|draggable="true"|Conversation →/);
-  assert.match(html,/there is no pretend drag and drop/);
+test('shared CRM cards show ownership, movement and the same activity actions',()=>{
+  const options={csrfToken:'csrf-test',cardActionsAvailable:true,assignees:[{id:contactId,name:'Alicia & Sam'}]};
+  const html=renderCrmPipelineBody(snapshot,options);
+  assert.match(html,/Internal owner/);
+  assert.match(html,/draggable="true"/);
+  assert.match(html,/Log conversation/);
+  assert.match(html,/Add note/);
+  assert.match(html,/Add task/);
+  assert.match(html,/Alicia &amp; Sam/);
+  assert.doesNotMatch(html,/class="crm-opportunity mhp-investor-card"/);
+  const viewer=renderCrmPipelineBody({...snapshot,workspace:{...snapshot.workspace,canWrite:false}},options);
+  assert.doesNotMatch(viewer,/<form class="crm-(?:card-activity|move)-form"|draggable="true"/);
 });
 
 test('marketing cards hide member finance controls while eligible shared CRM cards retain them',()=>{
@@ -52,7 +59,7 @@ test('marketing cards hide member finance controls while eligible shared CRM car
 });
 
 test('MHP client script is valid and submits the existing stage form',()=>{
-  assert.doesNotThrow(()=>new Script(MHP_CRM_CLIENT_SOURCE));
-  assert.match(MHP_CRM_CLIENT_SOURCE,/form\.requestSubmit\(submit\)/);
-  assert.match(MHP_CRM_CLIENT_SOURCE,/interactive\(event\.target\)/);
+  assert.doesNotThrow(()=>new Script(CRM_PIPELINE_CLIENT_SOURCE));
+  assert.match(CRM_PIPELINE_CLIENT_SOURCE,/form\.requestSubmit\(submit\)/);
+  assert.match(CRM_PIPELINE_CLIENT_SOURCE,/fetch\(form\.action/);
 });
