@@ -67,8 +67,38 @@ test('two-stage investor signup records one deal and a typed profile without ove
         VALUES($1,decode(repeat('af',32),'hex'),$2,$3,clock_timestamp()+interval '1 hour')`, [createHash('sha256').update(identity.sessionToken).digest(),user,workspace]);
       await service.saveRequirements(identity, { ...form, capital_gbp:'52000', criteria_version:'1', contactId:contact, version:'1' });
       assert.equal((await service.requirements(identity, contact)).criteria?.capitalGbp, 52000);
+      const consult = { ...form, strategy_land:'yes', strategy_rent_to_sa:'yes', strategy_title_split:'yes', capital_gbp:'62000', funding:'bridging',
+        criteria_version:'2', contactId:contact, version:'2', investor_goal:'Build long-term rental income', investor_experience:'some',
+        purchase_budget_gbp:'260000', borrowing_gbp:'195000', capital_availability:'release', finance_readiness:'broker', finance_support:'asked',
+        agreed_next_step:'Confirm when funds can be released', follow_up_on:'2026-12-10', internal_notes:'Ask whether timing depends on the sale.' };
+      await assert.rejects(service.saveRequirements(identity, { ...consult, capital_gbp:'1e5' }), /whole amount in pounds/);
+      await assert.rejects(service.saveRequirements(identity, { ...consult, follow_up_on:'2026-02-30' }), /valid follow-up date/);
+      await service.saveRequirements(identity, consult);
+      const saved = (await service.requirements(identity, contact)).criteria;
+      assert.deepEqual(saved?.strategies, ['btl','title_split','rent_to_sa','land']);
+      assert.equal(saved?.capitalGbp, 62000);
+      assert.equal(saved?.funding, 'bridging');
+      assert.equal(saved?.consultation?.purchaseBudgetGbp, 260000);
+      assert.equal(saved?.consultation?.borrowingGbp, 195000);
+      assert.equal(saved?.consultation?.followUpOn, '2026-12-10');
+      assert.equal(saved?.consultation?.internalNotes, consult.internal_notes);
+      assert.equal((await service.requirementSummaries(identity, [contact]))[contact]?.criteriaStatus, 'recorded');
+      await service.saveRequirements(identity, { contactId:contact, version:'3', criteria_version:'2', investor_goal:'Start with a rental', capital_gbp:'0' });
+      const partial = await service.requirements(identity, contact);
+      assert.equal(partial.criteria?.capitalGbp, 0);
+      assert.equal(partial.criteria?.timing, null);
+      assert.equal((await service.requirementSummaries(identity, [contact]))[contact]?.criteriaStatus, 'partial');
       const authors = await db.query(`SELECT actor_user_id FROM app.activities WHERE workspace_id=$1 AND activity_type='investor.criteria.saved'`, [workspace]);
-      assert.deepEqual(authors.rows,[{actor_user_id:user}]);
+      assert.deepEqual(authors.rows, Array(3).fill({actor_user_id:user}));
+      const legacyContact = randomUUID();
+      await db.query('INSERT INTO app.contacts (id,workspace_id,display_name) VALUES ($1,$2,$3)', [legacyContact,workspace,'Historic investor']);
+      await db.query('INSERT INTO app.investor_requirements (workspace_id,contact_id,capital_notes,notes) VALUES ($1,$2,$3,$4)', [workspace,legacyContact,'Around sixty thousand','Ask about their existing portfolio']);
+      await service.saveRequirements(identity, {contactId:legacyContact,version:'1',criteria_version:'2',investor_goal:'Discuss income'});
+      await service.saveRequirements(identity, {contactId:legacyContact,version:'2',criteria_version:'2',investor_goal:'Discuss income again'});
+      const preserved = await service.requirements(identity, legacyContact);
+      assert.equal(preserved.capital,'Around sixty thousand');
+      assert.equal(preserved.criteria?.capitalGbp,null);
+      assert.equal(preserved.notes,'Ask about their existing portfolio');
       await db.query(`UPDATE app.investor_sites SET published=false WHERE workspace_id=$1`, [workspace]);
       await assert.rejects(service.captureInvestorFit(slug, token, offer, undefined, criteria), /Site unavailable/);
     } finally {

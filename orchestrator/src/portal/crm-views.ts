@@ -162,7 +162,7 @@ export interface PipelinePageOptions extends CrmMutationContext {
   cardActionsAvailable?: boolean;
   assignees?: readonly PortalCrmAssignee[];
   cursor?: string;
-  investorDetails?: Readonly<Record<string,{capital:string;interests:string;locations?:string;timeframe?:string}>>;
+  investorDetails?: Readonly<Record<string,{capital:string;interests:string;locations?:string;timeframe?:string;criteriaStatus?:'recorded'|'partial'|'needed'}>>;
 }
 
 export interface TasksPageOptions extends CrmMutationContext {
@@ -612,8 +612,9 @@ function opportunityCard(opportunity: CrmOpportunityView, stages: readonly CrmSt
   const capital = brief(details?.capital);
   const interests = brief(details?.interests);
   const criteriaFields = [details?.capital, details?.interests, details?.locations, details?.timeframe];
-  const criteria = !details ? '' : criteriaFields.every(value => value?.trim()) ? '<span class="crm-criteria-status recorded">Criteria recorded</span>'
-    : criteriaFields.some(value => value?.trim()) ? '<span class="crm-criteria-status partial">Partial criteria</span>'
+  const criteriaStatus = details?.criteriaStatus ?? (criteriaFields.every(value => value?.trim()) ? 'recorded' : criteriaFields.some(value => value?.trim()) ? 'partial' : 'needed');
+  const criteria = !details ? '' : criteriaStatus === 'recorded' ? '<span class="crm-criteria-status recorded">Criteria recorded</span>'
+    : criteriaStatus === 'partial' ? '<span class="crm-criteria-status partial">Partial criteria</span>'
     : '<span class="crm-criteria-status">Criteria needed</span>';
   const finance = options.financeAvailable && workspace.canWrite && !investor && !options.mhpMarketingCards;
   const date = opportunity.nextTaskAt ? dateTime(opportunity.nextTaskAt, workspace.timezone) : '';

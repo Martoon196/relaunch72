@@ -71,7 +71,8 @@ test('deal filter supplies the guide before asking for typed investor criteria',
   const criteria = new URLSearchParams({ token, step: 'criteria', capital_gbp: '45,000', strategy_btl: 'yes', target_areas: 'Durham, DH1', funding: 'cash', purchase_timing: 'ready' });
   const missingPermission = await h.run('POST', url, criteria.toString());
   assert.equal(missingPermission.status, 400);
-  assert.match(missingPermission.body, /value="45,000"/);
+  assert.match(missingPermission.body, /name="capital_gbp" type="number"[^>]+value="45000"/);
+  assert.doesNotMatch(missingPermission.body, /name="(?:internal_notes|finance_readiness)"/);
   assert.equal(h.fit.length, 1);
   criteria.set('dealUpdates', 'yes');
   const saved = await h.run('POST', url, criteria.toString());

@@ -6,7 +6,7 @@ import { createPgPortalCrmPrincipalResolver } from './crm-pg-service.js';
 import type { PortalCrmRequestIdentity } from './crm-service.js';
 import type { InvestorSiteSettings,PublicInvestorSite } from './investor-site.js';
 import { InvestorMailError } from '../investor-mail/contracts.js';
-import { investorCriteriaSummary, parseInvestorCriteria, type InvestorCriteria } from './investor-criteria.js';
+import { investorCriteriaStatus, investorCriteriaSummary, parseInvestorConsultation, parseInvestorCriteria, type InvestorCriteria } from './investor-criteria.js';
 
 export const INVESTOR_ROUTE = '/portal/investors';
 export interface InvestorBusiness {
@@ -151,16 +151,19 @@ export class InvestorService {
       return r.rows[0] as InvestorRequirements;
     },{readOnly:true});
   }
-  async requirementSummaries(identity: PortalCrmRequestIdentity, contactIds: readonly string[]): Promise<Record<string,{capital:string;interests:string;locations:string;timeframe:string}>> {
+  async requirementSummaries(identity: PortalCrmRequestIdentity, contactIds: readonly string[]) {
     const ids=[...new Set(contactIds.map(investorUuid))];
     if(!ids.length)return {};
     const context=await this.context(identity);
     return withTransaction(this.readPool,context,async tx=>{
-      const rows=await tx.query<{id:string;capital:string;interests:string;locations:string;timeframe:string}>(`SELECT c.id::text AS id,COALESCE(r.capital_notes,'') AS capital,COALESCE(r.interests,'') AS interests,
-        COALESCE(r.locations,'') AS locations,COALESCE(r.timeframe,'') AS timeframe
+      const rows=await tx.query<{id:string;capital:string;interests:string;locations:string;timeframe:string;criteria:InvestorCriteria|null}>(`SELECT c.id::text AS id,COALESCE(r.capital_notes,'') AS capital,COALESCE(r.interests,'') AS interests,
+        COALESCE(r.locations,'') AS locations,COALESCE(r.timeframe,'') AS timeframe,r.criteria
         FROM app.contacts c LEFT JOIN app.investor_requirements r ON r.workspace_id=c.workspace_id AND r.contact_id=c.id
         WHERE c.workspace_id=app_private.current_workspace_id() AND c.id=ANY($1::uuid[]) AND c.deleted_at IS NULL`,[ids]);
-      return Object.fromEntries(rows.rows.map(({id,...requirements})=>[id,requirements]));
+      return Object.fromEntries(rows.rows.map(({id,criteria,...requirements})=>[id,{
+        ...requirements,
+        criteriaStatus: criteria ? investorCriteriaStatus(criteria) : undefined,
+      }]));
     },{readOnly:true});
   }
   async emailContactPoint(identity: PortalCrmRequestIdentity, contactId: string): Promise<string|null> {
@@ -176,29 +179,43 @@ export class InvestorService {
   }
   async saveRequirements(identity: PortalCrmRequestIdentity, form: Record<string,string>): Promise<void> {
     const id = investorUuid(form.contactId ?? ''), expected = version(form.version ?? '');
+    const field = (name: string) => form[name] ?? '';
     let criteria: InvestorCriteria | null = null;
     try {
-      if (form.criteria_version === '1') criteria = parseInvestorCriteria(name => form[name] ?? '');
+      if (form.criteria_version === '2') criteria = parseInvestorConsultation(field);
+      else if (form.criteria_version === '1') criteria = parseInvestorCriteria(field);
+      else if (form.criteria_version) throw new Error('Refresh the consultation form and try again.');
     } catch (error) {
       throw new InvestorError(400, error instanceof Error ? error.message : 'Check the investor criteria.');
     }
     const summary = criteria ? investorCriteriaSummary(criteria) : null;
-    const values = summary ? [summary.capital,summary.locations,summary.interests,summary.timeframe,summary.notes]
-      : [text(form.capital,'capital available',500,true),text(form.locations,'locations',1000,true),text(form.interests,'investment interests',1000,true),text(form.timeframe,'timing',500,true),text(form.notes,'notes',4000,true)];
+    const legacyValues = summary ? null : [text(form.capital,'capital available',500,true),text(form.locations,'locations',1000,true),text(form.interests,'investment interests',1000,true),text(form.timeframe,'timing',500,true),text(form.notes,'notes',4000,true)];
     const context = await this.context(identity);
     await withTransaction(this.commandPool,context,async tx => {
       const contact = await tx.query(`SELECT id FROM app.contacts WHERE workspace_id=app_private.current_workspace_id() AND id=$1 AND deleted_at IS NULL
         AND app_private.can_write_workspace(app_private.current_user_id(),workspace_id) FOR UPDATE`,[id]);
       if (!contact.rows.length) throw new InvestorError(403,'Investor is unavailable for editing.');
-      const old = await tx.query('SELECT row_version FROM app.investor_requirements WHERE workspace_id=app_private.current_workspace_id() AND contact_id=$1',[id]);
-      if (Number(old.rows[0]?.row_version ?? 0) !== expected) throw new InvestorError(409,'These requirements changed. Refresh before saving.');
+      const result = await tx.query<{row_version:string;capital_notes:string;locations:string;interests:string;timeframe:string;notes:string;criteria:InvestorCriteria|null}>(
+        'SELECT row_version,capital_notes,locations,interests,timeframe,notes,criteria FROM app.investor_requirements WHERE workspace_id=app_private.current_workspace_id() AND contact_id=$1',[id]);
+      const old = result.rows[0];
+      if (Number(old?.row_version ?? 0) !== expected || (old?.criteria && !criteria)) throw new InvestorError(409,'These requirements changed. Refresh before saving.');
+      const prior = old?.criteria ? investorCriteriaSummary(old.criteria) : undefined;
+      const values = summary ? [
+        summary.capital || (prior?.capital ? '' : old?.capital_notes ?? ''),
+        summary.locations || (prior?.locations ? '' : old?.locations ?? ''),
+        summary.interests || (prior?.interests ? '' : old?.interests ?? ''),
+        summary.timeframe || (prior?.timeframe ? '' : old?.timeframe ?? ''),
+        summary.notes || (prior?.notes ? '' : old?.notes ?? ''),
+      ] : legacyValues!;
+      const saved = criteria && form.criteria_version === '1' && old?.criteria?.consultation
+        ? { ...criteria, consultation: old.criteria.consultation } : criteria;
       await tx.query(`INSERT INTO app.investor_requirements(workspace_id,contact_id,capital_notes,locations,interests,timeframe,notes,criteria)
         VALUES(app_private.current_workspace_id(),$1,$2,$3,$4,$5,$6,$7::jsonb) ON CONFLICT(workspace_id,contact_id) DO UPDATE SET
         capital_notes=EXCLUDED.capital_notes,locations=EXCLUDED.locations,interests=EXCLUDED.interests,timeframe=EXCLUDED.timeframe,notes=EXCLUDED.notes,
-        criteria=EXCLUDED.criteria,row_version=app.investor_requirements.row_version+1,updated_at=clock_timestamp()`,[id,...values,criteria ? JSON.stringify(criteria) : null]);
+        criteria=EXCLUDED.criteria,row_version=app.investor_requirements.row_version+1,updated_at=clock_timestamp()`,[id,...values,saved ? JSON.stringify(saved) : null]);
       if (summary) await tx.query(`INSERT INTO app.activities(workspace_id,contact_id,activity_type,channel,actor_kind,actor_user_id,subject,body,request_id)
         VALUES(app_private.current_workspace_id(),$1,'investor.criteria.saved','crm','user',app_private.current_user_id(),'Investor criteria saved',$2,$3)`,
-        [id,[summary.interests,summary.locations,summary.capital,summary.funding,summary.timeframe,summary.notes].filter(Boolean).join('\n'),context.requestId]);
+        [id,[summary.interests,summary.locations,summary.capital,summary.funding,summary.timeframe,summary.notes].filter(Boolean).join('\n') || null,context.requestId]);
     });
   }
 }
