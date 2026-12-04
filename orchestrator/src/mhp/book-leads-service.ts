@@ -212,7 +212,7 @@ interface EmailRow extends Record<string, unknown> {
 }
 
 /** Serialise every writer of this person's CRM record: the same key the 17 Nov 2026 trigger locks. */
-async function lockPerson(tx: SqlExecutor, email: string): Promise<void> {
+export async function lockPerson(tx: SqlExecutor, email: string): Promise<void> {
   await tx.query(`/* mhp.book-lead-lock */ SELECT pg_advisory_xact_lock(hashtextextended('mhp:book-contact:'||$1::text,121))`, [email]);
 }
 
