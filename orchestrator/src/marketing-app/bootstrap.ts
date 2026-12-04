@@ -11,6 +11,13 @@ import {
 } from './config.js';
 
 /** Runs only as a one-off installer on the dedicated database, before the web process. */
+export class MarketingOwnerSetupError extends Error {
+  constructor(message:string) {
+    super(message);
+    this.name='MarketingOwnerSetupError';
+  }
+}
+
 export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
   const supplied=env.RL72_MARKETING_PROVISION_DATABASE_URL;
   if(!supplied)throw new Error('Marketing provisioning URL is missing');
@@ -22,7 +29,7 @@ export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
   const workerKey=marketingWorkerKey(env);
   if(key===workerKey)throw new Error('Marketing web and render credentials must differ');
   const email=env.RL72_MARKETING_OWNER_EMAIL?.trim().toLowerCase();
-  if(!email||email.length>320||!/^\S+@\S+\.\S+$/u.test(email))throw new Error('Marketing owner email is missing or invalid');
+  if(!email||email.length>320||!/^\S+@\S+\.\S+$/u.test(email))throw new MarketingOwnerSetupError('RL72_MARKETING_OWNER_EMAIL must contain a valid email address');
   const pool=new pg.Pool({connectionString:url.toString(),max:2});
   const directory=await mkdtemp(join(tmpdir(),'rl72-marketing-schema-'));
   try {
@@ -56,12 +63,14 @@ export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
       const marker=(await keeper.query<{id:string}>('SELECT id FROM rl72_marketing_installation.marker')).rows;
       if(marker.length!==1||marker[0]?.id!==MARKETING_INSTALLATION)throw new Error('Marketing installation marker mismatch');
       await runMigrations(pool,directory);
+      console.log('Dedicated RL72 Marketing migrations are current');
       // Runtime roles never receive the installer credential. Reapplying the
       // same secret reproduces each role password without rotating the owner login.
       for(const role of Object.values(marketingRoles)){
         await keeper.query(`ALTER ROLE ${pg.escapeIdentifier(role)} LOGIN PASSWORD ${pg.escapeLiteral(marketingRolePassword(key,role))}`);
       }
       await keeper.query(`ALTER ROLE ${pg.escapeIdentifier(MARKETING_WORKER_ROLE)} LOGIN PASSWORD ${pg.escapeLiteral(marketingRolePassword(workerKey,MARKETING_WORKER_ROLE))}`);
+      console.log('Dedicated RL72 Marketing database roles are ready');
       await keeper.query('BEGIN');
       try{
         await keeper.query('SET LOCAL ROLE r72_security_definer');
@@ -69,10 +78,11 @@ export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
         await keeper.query('SET LOCAL ROLE r72_owner');
         await keeper.query('UPDATE app_private.database_installation_identity SET installation_id=$1',[MARKETING_INSTALLATION]);
         const owner=(await keeper.query<{email:string}>('SELECT email::text FROM app.users WHERE id=$1',[MARKETING_OWNER])).rows[0];
-        if(owner&&owner.email!==email)throw new Error('The configured address differs from the provisioned Marketing owner');
+        if(owner&&owner.email!==email)throw new MarketingOwnerSetupError('The configured owner email differs from the provisioned Marketing account');
         if(!owner){
           const password=env.RL72_MARKETING_FIRST_PASSWORD;
-          if(!password||password.length<16||password.length>1024)throw new Error('Set a private initial Marketing password of at least 16 characters');
+          if(!password||password.length<12||password.length>1024)
+            throw new MarketingOwnerSetupError('RL72_MARKETING_FIRST_PASSWORD must contain 12 to 1,024 characters');
           const passwordHash=await hashPassword(password);
           await keeper.query("INSERT INTO app.organizations(id,name,slug,kind) VALUES($1,'RL72 Marketing','rl72-marketing','direct_customer')",[MARKETING_ORGANIZATION]);
           await keeper.query("INSERT INTO app.users(id,email,status,password_hash) VALUES($1,$2,'active',$3)",[MARKETING_OWNER,email,passwordHash]);
