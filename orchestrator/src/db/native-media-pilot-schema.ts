@@ -15,9 +15,8 @@ export const PRIVATE_MEDIA_PILOT_MIGRATIONS=[
   ['0167_native_media_local_render_jobs.sql','5351230bba00cad36eabb31db4932fb0431122bef235f6ba9e3c13daab99cd5e'],
   ['0168_native_media_local_output_private_review.sql','70f4e683bbd013df65049e50b7ee31f41e7c3ef0c6518f6588a18fe0d92ff0f0'],
   ['0169_native_media_media_worker_dispatch.sql','718f97cc16f97ed9de2a342750335200d8ae9619ad25d5f6df2d41744dc3af04'],
-  ['0170_native_media_private_object_sources.sql','dd331e411e8fb2b5b725b25c48d5dfa87cac8334379127b7126fca08e9d3eba4'],
-  ['0171_native_media_media_retention.sql','fc2bfc0fe0eb1b3c0c814232a322ea1b703437062e0b97a0b6c245d0a4955306'],
-  ['0172_native_media_media_metadata_erasure.sql','b1c2f60870f917a5b09f573fba509af7c78b72ea90f3646b0f41d9f58de3eca7'],
+  ['0170_native_media_blob_pilot_limit.sql','a30f0915cb5f7ca9d8b1608798d45abfea9805f05d2355d55b49c22112afcf6c'],
+  ['0171_native_media_blob_pilot_retention.sql','05b72b1637ab8404c70f399013e3a2caaa15ab710d2d5331a00ffc170447086b'],
 ] as const;
 
 /** Keep canonical web and older workers ready while the reviewed additive batch is applied. */
