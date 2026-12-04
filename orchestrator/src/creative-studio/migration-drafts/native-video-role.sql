@@ -9,7 +9,14 @@ BEGIN
     OR EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname='r72_native_video_definer') THEN
     RAISE EXCEPTION 'Unsafe media job function-owner role' USING ERRCODE='42501';
   END IF;
-  GRANT r72_native_video_definer TO r72_owner;
+  IF NOT EXISTS(
+    SELECT 1 FROM pg_auth_members m JOIN pg_roles granted ON granted.oid=m.roleid
+    JOIN pg_roles recipient ON recipient.oid=m.member
+    WHERE granted.rolname='r72_native_video_definer' AND recipient.rolname='r72_owner'
+      AND m.set_option
+  ) THEN
+    GRANT r72_native_video_definer TO r72_owner;
+  END IF;
 END $role$;
 SET LOCAL ROLE r72_owner;
 

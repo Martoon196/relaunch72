@@ -40,6 +40,46 @@ END $tables$;
 GRANT SELECT ON app.creative_media_source_videos TO r72_creative_studio_definer;
 GRANT CREATE ON SCHEMA app_private TO r72_creative_studio_definer;
 SET LOCAL ROLE r72_creative_studio_definer;
+CREATE FUNCTION app_private.creative_media_validate_edit(p_plan jsonb,p_source_ms bigint DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $f$
+DECLARE clip jsonb; start_ms bigint; end_ms bigint; clip_ms numeric; total_ms numeric:=0;
+BEGIN
+ IF jsonb_typeof(p_plan) IS DISTINCT FROM 'object'
+  OR coalesce(p_plan->>'canvas','') NOT IN('portrait','square','landscape')
+  OR jsonb_typeof(p_plan->'canvas') IS DISTINCT FROM 'string'
+  OR jsonb_typeof(p_plan->'clips') IS DISTINCT FROM 'array'
+  OR jsonb_typeof(p_plan->'disclosure') IS DISTINCT FROM 'string'
+  OR length(p_plan->>'disclosure')>280 OR p_plan->>'disclosure'~'[<>[:cntrl:]]'
+  OR p_plan->>'disclosure'!~*'(^|[[:space:]])#ad([[:space:]]|$)' THEN
+  RAISE EXCEPTION 'Invalid or incomplete timeline' USING ERRCODE='22023'; END IF;
+ IF jsonb_array_length(p_plan->'clips') NOT BETWEEN 1 AND 12 THEN
+  RAISE EXCEPTION 'Add one to twelve timeline clips' USING ERRCODE='22023'; END IF;
+ FOR clip IN SELECT value FROM jsonb_array_elements(p_plan->'clips') LOOP
+  IF jsonb_typeof(clip) IS DISTINCT FROM 'object'
+   OR jsonb_typeof(clip->'startMs') IS DISTINCT FROM 'number' OR coalesce(clip->>'startMs','')!~'^[0-9]{1,8}$'
+   OR jsonb_typeof(clip->'endMs') IS DISTINCT FROM 'number' OR coalesce(clip->>'endMs','')!~'^[0-9]{1,8}$'
+   OR jsonb_typeof(clip->'speed') IS DISTINCT FROM 'number'
+   OR jsonb_typeof(clip->'caption') IS DISTINCT FROM 'string'
+   OR length(clip->>'caption')>240 OR clip->>'caption'~'[<>[:cntrl:]]'
+   OR coalesce(clip->>'transition','') NOT IN('cut','fade')
+   OR (clip ? 'volume' AND jsonb_typeof(clip->'volume') IS DISTINCT FROM 'number') THEN
+   RAISE EXCEPTION 'Invalid clip fields in timeline' USING ERRCODE='22023'; END IF;
+  IF (clip->>'speed')::numeric NOT IN(0.5,1,2)
+   OR (clip ? 'volume' AND (clip->>'volume')::numeric NOT IN(0,0.25,0.5,1)) THEN
+   RAISE EXCEPTION 'Invalid clip speed or volume' USING ERRCODE='22023'; END IF;
+  start_ms:=(clip->>'startMs')::bigint; end_ms:=(clip->>'endMs')::bigint;
+  clip_ms:=(end_ms-start_ms)/(clip->>'speed')::numeric;
+  IF end_ms>36000000 OR (p_source_ms IS NOT NULL AND end_ms>p_source_ms)
+   OR clip_ms NOT BETWEEN 1000 AND 120000 THEN
+   RAISE EXCEPTION 'Timeline clips must last 1–120 seconds and stay within the uploaded video.' USING ERRCODE='22023'; END IF;
+  total_ms:=total_ms+clip_ms;
+ END LOOP;
+ IF total_ms>300000 THEN
+  RAISE EXCEPTION 'Videos can be up to five minutes long.' USING ERRCODE='22023'; END IF;
+END $f$;
+REVOKE ALL ON FUNCTION app_private.creative_media_validate_edit(jsonb,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app_private.creative_media_validate_edit(jsonb,bigint) TO r72_native_video_definer;
+
 CREATE FUNCTION app_private.creative_media_edit_command(
  p_workspace uuid,p_session bytea,p_action text,p_input jsonb
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $f$
@@ -84,22 +124,16 @@ BEGIN
  OR encode(public.digest(raw,'sha256'),'hex') IS DISTINCT FROM p_input->>'planSha256' THEN
   RAISE EXCEPTION 'Reviewed timeline digest mismatch' USING ERRCODE='22023'; END IF;
  plan_data:=raw::jsonb;
- IF jsonb_typeof(plan_data)<>'object' OR plan_data->>'canvas' NOT IN('portrait','square','landscape')
- OR jsonb_typeof(plan_data->'clips')<>'array' OR jsonb_array_length(plan_data->'clips') NOT BETWEEN 1 AND 12
- OR coalesce(length(plan_data->>'disclosure'),0)>280 OR coalesce(plan_data->>'disclosure','')!~*'(^|[[:space:]])#ad([[:space:]]|$)' THEN
-  RAISE EXCEPTION 'Invalid or incomplete timeline payload' USING ERRCODE='22023'; END IF;
- IF EXISTS(SELECT 1 FROM jsonb_array_elements(plan_data->'clips') c
-  WHERE jsonb_typeof(c)<>'object' OR coalesce(c->>'startMs','')!~'^[0-9]{1,8}$'
-  OR coalesce(c->>'endMs','')!~'^[0-9]{1,8}$'
-  OR (c->>'endMs')::bigint<=(c->>'startMs')::bigint
-  OR (c->>'endMs')::bigint>36000000
-  OR c->>'transition' NOT IN('cut','fade')
-  OR c->>'speed' NOT IN('0.5','1','2') OR length(coalesce(c->>'caption',''))>240) THEN
-   RAISE EXCEPTION 'Invalid clip timing or transition' USING ERRCODE='22023'; END IF;
+ PERFORM app_private.creative_media_validate_edit(plan_data);
  SELECT * INTO source FROM app.creative_media_source_videos
  WHERE workspace_id=p_workspace AND id=source_id;
  IF source.id IS NULL OR source.sha256 IS DISTINCT FROM p_input->>'sourceSha256' THEN
   RAISE EXCEPTION 'Source not in this private workspace or digest changed' USING ERRCODE='42501'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended('rl72-media-lifecycle:'||p_workspace::text,0));
+ IF EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=source.id) THEN
+  RAISE EXCEPTION 'This source was deleted. Choose another video.' USING ERRCODE='55000'; END IF;
+ PERFORM app_private.creative_media_validate_edit(plan_data,(SELECT probe.duration_ms FROM app.creative_media_video_probes probe
+  WHERE probe.workspace_id=p_workspace AND probe.source_id=source.id AND probe.status='verified_technical'));
  PERFORM pg_advisory_xact_lock(hashtextextended('rl72-video-edit:'||p_workspace::text||':'||project_id::text,0));
  SELECT * INTO replay FROM app.creative_media_edit_commands
   WHERE workspace_id=p_workspace AND command_id=cmd;

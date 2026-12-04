@@ -20,7 +20,7 @@ export function localVideoDraftCommand(input:LocalVideoHandoffInput,manifest:Loc
   ||typeof input.title!=='string'||!input.title.trim()||input.title.length>160||/[<>\x00-\x1f]/u.test(input.title)
   ||typeof input.caption!=='string'||!input.caption.trim()||input.caption.length>2000||/[<>\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(input.caption))throw new SeoBlogError(400,'Exact reviewed video, caption and intended platform required');
  const reviewed=Date.parse(manifest.reviewedAt),age=now.getTime()-reviewed;
- if(!Number.isFinite(age)||age<0||age>14*60*1000)throw new SeoBlogError(409,'Record a fresh private review before requesting canonical video approval');
+ if(!Number.isFinite(age)||age<0||age>14*60*1000)throw new SeoBlogError(409,'Review the private video again before sending it for approval');
  const content=JSON.stringify({schema:'relaunch72.video-draft/v1',platform:input.platform,title:input.title.trim(),publicationCopy:input.caption,video:manifest,distribution:'pending_canonical_review'});
  return {commandKey:'media-video:'+input.commandId,origin:'generated',kind:'video',title:input.title.trim(),contentMimeType:'video/mp4',content,
   source:{system:'relaunch72.private-video',itemId:manifest.outputId+':'+input.commandId,version:manifest.sha256+':review:'+manifest.reviewRevision},

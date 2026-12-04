@@ -23,7 +23,7 @@ export function creativeMediaEditorPage(shell:Shell,sources:readonly VideoSource
  return layout(shell,'Video timeline editor',STYLE+editorStyle
   +'<section class="card"><h1>Video timeline editor</h1>'
   +'<p>Videos can be up to five minutes long; each clip lasts 1–120 seconds. Captions support Latin letters, numbers and punctuation, without emoji. Words wrap automatically. The #ad label is always shown. Each save keeps a new version.</p>'
-  +'<p class="notice">Saving is not rendering or approval. No external provider, affiliate promotion or social post is triggered.</p>'
+  +'<p class="notice">Save your edit here and create a private preview when you are ready.</p>'
   +'<p><a href="'+base(shell)+'">Back to Creative Studio</a> · <a href="'+base(shell)+'/sources">Video sources</a></p></section>'
   +(sources.length?'<section class="card"><h2>New timeline</h2>'+form()+'</section>':
     '<section class="card">Upload private source footage to create an edit.</section>')

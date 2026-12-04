@@ -26,7 +26,7 @@ import {withTransaction} from '../../src/db/transaction.js';
 import {fixtureBrand} from '../rl72-method-fixtures.js';
 import {PgSeoBlogStore} from '../../src/seo-blog/pg-store.js';
 import {PgCreativeVideoSources} from '../../src/creative-studio/media-video-source-pg-store.js';
-import {PgVideoSourceProbeWorker,ffprobeFromBytes} from '../../src/creative-studio/media-source-probe.js';
+import {PgVideoSourceProbeWorker,claimVideoProbe,ffprobeFromBytes,recordVideoProbe,VIDEO_PROBE_VERSION} from '../../src/creative-studio/media-source-probe.js';
 import {PgMediaEditStore} from '../../src/creative-studio/media-edit-pg-store.js';
 import {PgLocalRenderOwner,PgLocalRenderWorker,runQueuedLocalRender,renderLocalVideo}
  from '../../src/creative-studio/media-local-render-pg-store.js';
@@ -215,6 +215,11 @@ test('real native render starts from exact owned, independently probed source an
    const expired=randomUUID();await sources.begin(a.brand.id,expired,metadata);await sources.part(a.brand.id,expired,0,large.subarray(0,LARGE_MEDIA_PART_BYTES));
    await admin.query("UPDATE app.creative_media_object_uploads SET expires_at=now()-interval '1 second' WHERE workspace_id=$1 AND id=$2",[a.brand.id,expired]);
    const cleaned=await new PgPrivateObjectCleanupWorker(workerPool,'object-cleanup-proof',files,flags).sweep(a.brand.id);assert.ok(cleaned.some(x=>x.sourceId===expired&&x.state==='cleaned'));
+   const cancelled=randomUUID();await sources.begin(a.brand.id,cancelled,metadata);await sources.cancel(a.brand.id,cancelled);
+   for(const id of [expired,cancelled]){
+    const row=(await admin.query('SELECT metadata FROM app.creative_media_object_uploads WHERE workspace_id=$1 AND id=$2',[a.brand.id,id])).rows[0];
+    assert.deepEqual(row.metadata,{erased:true,mime:'video/mp4'});
+   }
    assert.deepEqual(await files.parts(a.brand.id,sourceId,large.length),[]);await files.verify(finished);
    assert.equal((await sources.source(a.brand.id,sourceId)).sha256,sha(large),'housekeeping must preserve completed canonical objects');
   });
@@ -276,10 +281,10 @@ test('real native render starts from exact owned, independently probed source an
    const final=(await admin.query('SELECT state,attempts FROM app.creative_media_local_render_jobs WHERE workspace_id=$1 AND id=$2',[a.brand.id,retryJob])).rows[0];assert.deepEqual(final,{state:'failed',attempts:3});
   });
   await t.test('R8 SQL admission rejects subsecond and beyond-source trims before creating a job',async()=>{
-   for(const endMs of [500,9000]){
-    const project=randomUUID(),invalid={...plan,clips:[{...plan.clips[0]!,endMs}]},digest=sha(Buffer.from(JSON.stringify(invalid)));
+   for(const clip of [{endMs:500},{endMs:9000},{endMs:121000},{speed:null},{speed:undefined},{caption:null}]){
+    const project=randomUUID(),invalid={...plan,clips:[{...plan.clips[0]!,...clip}]},digest=sha(Buffer.from(JSON.stringify(invalid)));
     await admin.query('INSERT INTO app.creative_media_edit_projects(workspace_id,id,revision,source_id,source_sha256,plan,plan_sha256,created_by) VALUES($1,$2,1,$3,$4,$5,$6,$7)',[a.brand.id,project,upload.id,upload.sha256,JSON.stringify(invalid),digest,a.principal.userId]);
-    await assert.rejects(a.owner.enqueue({...enqueue,projectId:project,revision:1,jobId:randomUUID(),commandId:randomUUID(),planSha256:digest}),/at least one second|within the uploaded video/iu);
+    await assert.rejects(a.owner.enqueue({...enqueue,projectId:project,revision:1,jobId:randomUUID(),commandId:randomUUID(),planSha256:digest}),/within the uploaded video|invalid clip fields/iu);
    }
   });
   await t.test('the SQL queue cap rejects a twenty-first outstanding render',async()=>{
@@ -294,11 +299,36 @@ test('real native render starts from exact owned, independently probed source an
    const healthy=await new PgCreativeVideoSources(content,b.principal).upload({workspaceId:ws,commandId:randomUUID(),fileName:'healthy.mp4',rights:'owned',rightsConfirmed:true,evidenceSha256:null,bytes});
    const files=new PrivateMediaFiles(join(temp,'unreachable-disk')),flags={...env,RL72_MEDIA_PRIVATE_FILES_ENABLED:'true',RL72_MEDIA_DISPATCH_ENABLED:'true'},discovery=new PgOfflineMediaDiscovery(workerPool,'R2-reproduction');
    const seen:string[]=[];
-   for(let tick=0;tick<4;tick++)await runOfflineMediaTick(ws,{pending:(w,n)=>discovery.pending(w,n),deferProbe:(w,id)=>discovery.deferProbe(w,id),probe:async(w,id)=>{seen.push(id);return await new PgPrivateObjectProbeWorker(workerPool,'R2-object',files,flags).run(w,id)??new PgVideoSourceProbeWorker(workerPool,'R2-small').run(w,id);},render:async()=>{throw Error('Unexpected render');}},{env:flags,limit:1});
+   for(let tick=0;tick<4;tick++)await runOfflineMediaTick(ws,{pending:(w,n)=>discovery.pending(w,n),probe:async(w,id)=>{seen.push(id);return await new PgPrivateObjectProbeWorker(workerPool,'R2-object',files,flags).run(w,id)??new PgVideoSourceProbeWorker(workerPool,'R2-small').run(w,id);},render:async()=>{throw Error('Unexpected render');}},{env:flags,limit:1});
    assert.deepEqual(seen,[missing,healthy.id]);
    assert.equal((await admin.query('SELECT attempts,retry_at>clock_timestamp() waiting FROM app.creative_media_probe_retries WHERE workspace_id=$1 AND source_id=$2',[ws,missing])).rows[0].waiting,true);
    assert.equal((await admin.query('SELECT status FROM app.creative_media_video_probes WHERE workspace_id=$1 AND source_id=$2',[ws,healthy.id])).rows[0].status,'verified_technical');
+   assert.equal((await new PgCreativeVideoSources(content,b.principal).list(ws)).find(s=>s.id===missing)?.state,'retry_pending');
    console.log('R2 reproduction PASS: unreachable large file deferred; healthy upload probed by second tick');
+  });
+  await t.test('probe attempts survive a lost worker, reject late results and stop after three starts',async()=>{
+   const ws=b.brand.id,sources=new PgCreativeVideoSources(content,b.principal);
+   const source=await sources.upload({workspaceId:ws,commandId:randomUUID(),fileName:'check-retry.mp4',rights:'owned',rightsConfirmed:true,evidenceSha256:null,bytes});
+   const workerContext={actorKind:'worker' as const,workspaceId:ws,requestId:'test-probe-lease'};
+   const claim=()=>withTransaction(workerPool,workerContext,t=>claimVideoProbe(t,ws,source.id,'pg_blob'));
+   const [one,two]=await Promise.all([claim(),claim()]);
+   const token=one??two;
+   assert.ok(token);
+   assert.equal(Number(!!one)+Number(!!two),1);
+   const discovery=new PgOfflineMediaDiscovery(workerPool,'test-probe-discovery');
+   assert.ok(!(await discovery.pending(ws,10)).some(item=>item.id===source.id));
+   const expire=()=>admin.query("UPDATE app.creative_media_probe_retries SET retry_at=clock_timestamp()-interval '1 second' WHERE workspace_id=$1 AND source_id=$2",[ws,source.id]);
+   await expire();
+   const temporary={status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode:'tool_unavailable'} as const;
+   const probe=new PgVideoSourceProbeWorker(workerPool,'test-probe-retry');
+   assert.equal((await probe.run(ws,source.id,async()=>temporary)).status,'retry_pending');
+   await assert.rejects(withTransaction(workerPool,workerContext,t=>recordVideoProbe(t,ws,source.id,token,source.sha256,temporary)),/no longer current/iu);
+   await expire();
+   assert.equal((await probe.run(ws,source.id,async()=>temporary)).status,'probe_failed');
+   assert.equal((await sources.list(ws)).find(row=>row.id===source.id)?.state,'probe_failed');
+   assert.equal((await admin.query('SELECT 1 FROM app.creative_media_video_probes WHERE workspace_id=$1 AND source_id=$2',[ws,source.id])).rowCount,0);
+   await expire();
+   assert.equal(await claim(),null);
   });
   await t.test('owner erasure blocks reads immediately, removes stored bytes and isolates tenants',async()=>{
    const flags={...env,RL72_MEDIA_RETENTION_ENABLED:'true'};
@@ -338,6 +368,10 @@ test('real native render starts from exact owned, independently probed source an
    await janitor.sweep(a.brand.id);
    assert.equal((await admin.query("SELECT count(*)::int n FROM app.creative_media_erasures WHERE workspace_id=$1 AND id=ANY($2::uuid[])",[a.brand.id,ids])).rows[0].n,0,'default retains owner library indefinitely');
    await new PgMediaErasureOwner(content,a.principal,{...env,RL72_MEDIA_RETENTION_ENABLED:'true'}).setRetention(a.brand.id,30,true);
+   await janitor.sweep(a.brand.id);
+   const first=(await admin.query("SELECT s.file_name FROM app.creative_media_source_videos s JOIN app.creative_media_erasures e ON e.workspace_id=s.workspace_id AND e.id=s.id AND e.kind='source' WHERE s.workspace_id=$1 AND s.id=ANY($2::uuid[]) AND e.erased_at IS NOT NULL",[a.brand.id,ids])).rows;
+   assert.ok(first.length>0);
+   assert.ok(first.every(row=>row.file_name==='Deleted video'));
    for(let n=0;n<6;n++)await janitor.sweep(a.brand.id);
    const result=await admin.query("SELECT count(*)::int n FROM app.creative_media_erasures WHERE workspace_id=$1 AND kind='source' AND id=ANY($2::uuid[]) AND erased_at IS NOT NULL",[a.brand.id,ids]);assert.equal(result.rows[0].n,14);
   });

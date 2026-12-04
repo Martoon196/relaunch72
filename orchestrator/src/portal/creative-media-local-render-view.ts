@@ -50,7 +50,14 @@ export function creativeMediaLocalRenderPage(shell:Shell, model:{
  };
  const jobs=model.jobs.map(j=>'<li><strong>'+e(({queued:'Waiting',claimed:'Creating video',completed:'Ready',failed:'Could not create video'})[j.state])+'</strong>'
    +' · saved plan v'+e(j.revision)+' · '
-   +e(j.createdAt.slice(0,16))+(j.failureReason?'<p>'+e(({source_changed:'The source was deleted or changed. Choose another video.',render_failed:'The video could not be created. Retrying if possible.',renderer_unavailable:'Video processing is temporarily unavailable. We will retry.',output_invalid:'The finished video could not be checked. Try a different edit.',tool_limit:'This video exceeded a processing or storage limit. Shorten the edit or free some space.'} as Record<string,string>)[j.failureReason]??'The video could not be created. Try again.')+'</p>':'')+'</li>').join('');
+   +e(j.createdAt.slice(0,16))+(j.failureReason?'<p>'+e(j.willRetry?'We will try again shortly.':
+    ({source_changed:'The source was deleted or changed. Choose another video.',
+      render_failed:'We could not create the video. Try a shorter edit or choose another video.',
+      renderer_unavailable:'Video processing is temporarily unavailable. Try creating the video again later.',
+      invalid_edit:'This saved edit could not be used. Open the editor, make a change and save it again.',
+      output_invalid:'The finished video could not be checked. Try a different edit.',
+      tool_limit:'This video exceeded a processing or storage limit. Shorten the edit or free some space.'
+    } as Record<string,string>)[j.failureReason]??'The video could not be created. Try again.')+'</p>':'')+'</li>').join('');
  const outputs=model.outputs.map(o=>'<li><strong>Private video</strong>'
    +' · '+e(o.width)+'×'+e(o.height)+' · '
    +(o.durationMs/1000).toFixed(1)+'s'

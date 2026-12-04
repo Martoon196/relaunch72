@@ -61,8 +61,16 @@ BEGIN
     RETURN coalesce((SELECT jsonb_agg(jsonb_build_object(
       'id',s.id,'fileName',s.file_name,'sha256',s.sha256,'byteLength',s.byte_length,
       'mime',s.mime,'rights',s.rights,'evidenceSha256',s.evidence_sha256,
-      'state',CASE WHEN EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=s.workspace_id AND e.kind='source' AND e.id=s.id) THEN 'deleted' WHEN EXISTS(SELECT 1 FROM app.creative_media_video_probes p WHERE p.workspace_id=s.workspace_id AND p.source_id=s.id) THEN (SELECT p.status FROM app.creative_media_video_probes p WHERE p.workspace_id=s.workspace_id AND p.source_id=s.id) WHEN EXISTS(SELECT 1 FROM app.creative_media_probe_retries r WHERE r.workspace_id=s.workspace_id AND r.source_id=s.id) THEN 'retry_pending' ELSE coalesce((SELECT p.status FROM app.creative_media_video_probes p WHERE p.workspace_id=s.workspace_id AND p.source_id=s.id),s.state) END,'createdAt',s.created_at,'storageKind',s.storage_kind) ORDER BY s.created_at DESC)
-      FROM app.creative_media_source_videos s WHERE s.workspace_id=p_workspace),'[]'::jsonb);
+      'state',CASE WHEN e.id IS NOT NULL THEN 'deleted' WHEN p.status IS NOT NULL THEN p.status
+        WHEN r.attempts>=3 AND r.retry_at<=clock_timestamp() THEN 'probe_failed'
+        WHEN r.attempts>=3 AND r.last_error IN('tool_unavailable','probe_failed') THEN 'probe_failed'
+        WHEN r.source_id IS NOT NULL THEN 'retry_pending' ELSE s.state END,
+      'failureReason',coalesce(p.rejection_code,r.last_error),'createdAt',s.created_at,'storageKind',s.storage_kind) ORDER BY s.created_at DESC)
+      FROM app.creative_media_source_videos s
+      LEFT JOIN app.creative_media_video_probes p ON p.workspace_id=s.workspace_id AND p.source_id=s.id
+      LEFT JOIN app.creative_media_probe_retries r ON r.workspace_id=s.workspace_id AND r.source_id=s.id
+      LEFT JOIN app.creative_media_erasures e ON e.workspace_id=s.workspace_id AND e.kind='source' AND e.id=s.id
+      WHERE s.workspace_id=p_workspace),'[]'::jsonb);
   END IF;
   IF p_action<>'upload' OR p_command IS NULL OR p_meta IS NULL OR p_bytes IS NULL
     OR jsonb_typeof(p_meta)<>'object' OR octet_length(p_meta::text)>1024
@@ -76,13 +84,11 @@ BEGIN
   IF hash IS DISTINCT FROM p_meta->>'sha256'
     OR fname IS NULL OR length(fname) NOT BETWEEN 1 AND 160
     OR fname~'[[:cntrl:]<>/\\]'
-    OR mime NOT IN('video/mp4','video/webm')
+    OR mime IS DISTINCT FROM 'video/mp4'
     OR (rights='licensed' AND coalesce(evidence,'') !~ '^[a-f0-9]{64}$')
     OR (evidence IS NOT NULL AND evidence !~ '^[a-f0-9]{64}$')
-    OR (mime='video/mp4' AND (
-       right(lower(fname),4)<>'.mp4' OR substring(p_bytes from 5 for 4)<>decode('66747970','hex')))
-    OR (mime='video/webm' AND (
-       right(lower(fname),5)<>'.webm' OR substring(p_bytes from 1 for 4)<>decode('1a45dfa3','hex'))) THEN
+    OR right(lower(fname),4)<>'.mp4'
+    OR substring(p_bytes from 5 for 4)<>decode('66747970','hex') THEN
     RAISE EXCEPTION 'Source digest, container or rights mismatch' USING ERRCODE='22023'; END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('rl72-media-source:'||p_workspace::text,0));
   SELECT * INTO source FROM app.creative_media_source_videos

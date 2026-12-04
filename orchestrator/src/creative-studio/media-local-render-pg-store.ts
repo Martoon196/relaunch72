@@ -31,6 +31,7 @@ export interface LocalRenderJobRow {
  readonly sourceId:string;readonly sourceSha256:string;readonly planSha256:string;
  readonly state:LocalRenderJobState;readonly outputId:string|null;
  readonly failureReason?:string|null;
+ readonly willRetry?:boolean;
  readonly createdAt:string;readonly updatedAt:string;
 }
 export interface LocalRenderOutputRow {
@@ -137,23 +138,30 @@ export class PgLocalRenderWorker {
     (await t.query<PgLocalClaim>(
       'SELECT * FROM app_private.creative_media_local_render_claim($1,$2)',
       [workspaceId,jobId])).rows[0]);
-  if(!row||!UUID.test(row.claim_token)||!SHA.test(row.source_sha256)
-    ||!SHA.test(row.plan_sha256)||(row.storage_kind!=='private_object'&&!Buffer.isBuffer(row.raw_bytes)))
+  if(!row||!UUID.test(row.claim_token))
    throw new SeoBlogError(409,'Local render job claim is unavailable');
-  const plan=checkVideoEditPlan(row.plan);
-  if(videoEditDigest(plan)!==row.plan_sha256
-    ||(row.storage_kind!=='private_object'&&(!row.raw_bytes||sha(row.raw_bytes)!==row.source_sha256||row.raw_bytes.length>LOCAL_RENDER_MAX_BYTES)))
-   throw new SeoBlogError(409,'Leased timeline or source SHA no longer matches');
-  const probe:VideoProbe={status:'verified_technical',checkerVersion:row.checker_version,
-    durationMs:Number(row.duration_ms),width:Number(row.width),height:Number(row.height),
-    frameRate:Number(row.frame_rate),videoCodec:row.video_codec,
-    audioPresent:row.audio_present};
-  if(probe.checkerVersion!==VIDEO_PROBE_VERSION
-    ||!Number.isSafeInteger(probe.durationMs)||!Number.isFinite(probe.frameRate))
-   throw new SeoBlogError(409,'Trusted technical probe is incomplete');
-  return {claimToken:row.claim_token,plan,planSha256:row.plan_sha256,
-    sourceSha256:row.source_sha256,bytes:row.raw_bytes?Buffer.from(row.raw_bytes):null,probe,
-    ...(row.storage_kind==='private_object'?{object:{workspaceId,sourceId:row.source_id,sha256:row.source_sha256,byteLength:Number(row.source_byte_length),mime:row.source_mime,objectKey:row.object_key!}}:{})};
+  try{
+   if(!SHA.test(row.source_sha256)||!SHA.test(row.plan_sha256)
+     ||(row.storage_kind!=='private_object'&&!Buffer.isBuffer(row.raw_bytes)))
+    throw new SeoBlogError(409,'Local render job claim is incomplete');
+   const plan=checkVideoEditPlan(row.plan);
+   if(videoEditDigest(plan)!==row.plan_sha256
+     ||(row.storage_kind!=='private_object'&&(!row.raw_bytes||sha(row.raw_bytes)!==row.source_sha256||row.raw_bytes.length>LOCAL_RENDER_MAX_BYTES)))
+    throw new SeoBlogError(409,'Leased timeline or source SHA no longer matches');
+   const probe:VideoProbe={status:'verified_technical',checkerVersion:row.checker_version,
+     durationMs:Number(row.duration_ms),width:Number(row.width),height:Number(row.height),
+     frameRate:Number(row.frame_rate),videoCodec:row.video_codec,
+     audioPresent:row.audio_present};
+   if(probe.checkerVersion!==VIDEO_PROBE_VERSION
+     ||!Number.isSafeInteger(probe.durationMs)||!Number.isFinite(probe.frameRate))
+    throw new SeoBlogError(409,'Trusted technical probe is incomplete');
+   return {claimToken:row.claim_token,plan,planSha256:row.plan_sha256,
+     sourceSha256:row.source_sha256,bytes:row.raw_bytes?Buffer.from(row.raw_bytes):null,probe,
+     ...(row.storage_kind==='private_object'?{object:{workspaceId,sourceId:row.source_id,sha256:row.source_sha256,byteLength:Number(row.source_byte_length),mime:row.source_mime,objectKey:row.object_key!}}:{})};
+  }catch(error){
+   await this.fail(workspaceId,jobId,row.claim_token,'invalid_edit');
+   throw error;
+  }
  }
  async heartbeat(workspaceId:string,jobId:string,claimToken:string):Promise<boolean>{
   checkedEditId(jobId);checkedEditId(claimToken);
@@ -178,7 +186,7 @@ export class PgLocalRenderWorker {
     }),output.bytes])).rows[0]!.value);
  }
  fail(workspaceId:string,jobId:string,claimToken:string,
-   reason:'render_failed'|'renderer_unavailable'|'source_changed'|'output_invalid'|'tool_limit')
+   reason:'render_failed'|'renderer_unavailable'|'source_changed'|'output_invalid'|'tool_limit'|'invalid_edit')
    :Promise<{id:string;state:'failed'}>{
   if(!UUID.test(jobId)||!UUID.test(claimToken))
    throw new SeoBlogError(400,'Exact scoped claim required');
@@ -196,37 +204,44 @@ export async function runQueuedLocalRender(
  workspaceId:string,jobId:string,
  ports:{
    readonly ledger:Pick<PgLocalRenderWorker,'claim'|'complete'|'fail'> & Partial<Pick<PgLocalRenderWorker,'heartbeat'>>;
-   readonly objectRenderer?:(object:PrivateMediaObject,probe:VideoProbe,plan:VideoEditPlan)=>Promise<LocalRenderOutput>;
+   readonly objectRenderer?:(object:PrivateMediaObject,probe:VideoProbe,plan:VideoEditPlan,signal?:AbortSignal)=>Promise<LocalRenderOutput>;
    readonly renderer:(source:{bytes:Buffer;sha256:string;probe:VideoProbe},
-       plan:VideoEditPlan)=>Promise<LocalRenderOutput>;
+       plan:VideoEditPlan,options?:{signal:AbortSignal})=>Promise<LocalRenderOutput>;
  },
 ):Promise<{state:'completed'|'failed'|'reconciliation_required';jobId:string;outputId?:string}> {
  const claim=await ports.ledger.claim(workspaceId,jobId);
  let output:LocalRenderOutput;
- let alive=true,busy=false;
- const heartbeat=ports.ledger.heartbeat?setInterval(()=>{if(busy)return;busy=true;ports.ledger.heartbeat!(workspaceId,jobId,claim.claimToken).then(ok=>{if(!ok)alive=false;}).catch(()=>{/* transient transport failure: the lease/final settlement remain authoritative */}).finally(()=>{busy=false;});},15000):null;
+ const controller=new AbortController();
+ let busy=false;
+ const heartbeat=ports.ledger.heartbeat?setInterval(()=>{
+  if(busy)return;
+  busy=true;
+  ports.ledger.heartbeat!(workspaceId,jobId,claim.claimToken)
+   .then(ok=>{if(!ok)controller.abort();})
+   .catch(()=>{/* The lease and final settlement remain authoritative. */})
+   .finally(()=>{busy=false;});
+ },15000):null;
  try{
   if(claim.object){
    if(!ports.objectRenderer)throw new SeoBlogError(503,'Private object renderer unavailable');
-   output=await ports.objectRenderer(claim.object,claim.probe,claim.plan);
+   output=await ports.objectRenderer(claim.object,claim.probe,claim.plan,controller.signal);
   }else{
   if(!claim.bytes)throw new SeoBlogError(409,'Exact leased bytes unavailable');
   output=await ports.renderer({
    bytes:claim.bytes,sha256:claim.sourceSha256,probe:claim.probe,
-  },claim.plan);
+  },claim.plan,{signal:controller.signal});
   }
-  if(!alive){if(heartbeat)clearInterval(heartbeat);return {state:'reconciliation_required',jobId};}
+  if(controller.signal.aborted)return {state:'reconciliation_required',jobId};
   if(output.sourceSha256!==claim.sourceSha256||output.planSha256!==claim.planSha256)
    throw new SeoBlogError(422,'Native output is not tied to exact claimed timeline');
  }catch(error){
-  if(heartbeat)clearInterval(heartbeat);
+  if(controller.signal.aborted)return {state:'reconciliation_required',jobId};
   const code=error instanceof SeoBlogError && error.status===413?'tool_limit':
    error instanceof SeoBlogError && error.status===409?'source_changed':
    error instanceof SeoBlogError && error.status===503?'renderer_unavailable':'render_failed';
   await ports.ledger.fail(workspaceId,jobId,claim.claimToken,code);
   return {state:'failed',jobId};
- }
- if(heartbeat)clearInterval(heartbeat);
+ }finally{if(heartbeat)clearInterval(heartbeat);}
  try{
   const saved=await ports.ledger.complete(workspaceId,jobId,claim.claimToken,output);
   return {state:'completed',jobId,outputId:saved.id};

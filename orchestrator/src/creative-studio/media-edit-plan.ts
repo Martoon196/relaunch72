@@ -44,8 +44,9 @@ export function checkVideoEditPlan(value:unknown):VideoEditPlan {
     return bad('Clip timing is invalid');
   if(typeof x.caption!=='string'||Array.from(x.caption).length>240||/[<>\u0000-\u001f\u007f]/u.test(x.caption))
     return bad('Caption must be plain, bounded text');
-  if(!supportedCaption(x.caption))return bad('Captions support Latin letters, numbers and punctuation. Emoji and other scripts are not supported yet.');
-  if(x.caption.split(/\s+/u).some(w=>captionWidth(w)>720*.78))return bad('A caption word is too long. Add a space or shorten it.');
+  if(!supportedCaption(x.caption.normalize('NFC')))return bad('Captions support Latin letters, numbers and punctuation. Emoji and other scripts are not supported yet.');
+  const canvasWidth=v.canvas==='landscape'?1280:720;
+  if(x.caption.normalize('NFC').split(/\s+/u).some(w=>captionWidth(w)>canvasWidth*.78))return bad('A caption word is too long. Add a space or shorten it.');
   if(x.transition!=='cut'&&x.transition!=='fade')return bad('Unsupported video transition');
   if(x.speed!==0.5&&x.speed!==1&&x.speed!==2)return bad('Unsupported clip speed');
   if(x.volume!==undefined&&![0,0.25,0.5,1].includes(x.volume as number))return bad('Unsupported audio volume');

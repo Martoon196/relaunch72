@@ -41,13 +41,19 @@ BEGIN
  IF app_private.current_actor_kind() IS DISTINCT FROM 'worker' OR app_private.current_workspace_id() IS DISTINCT FROM p_workspace THEN RAISE EXCEPTION 'Scoped worker required' USING ERRCODE='42501'; END IF;
  PERFORM pg_advisory_xact_lock(hashtextextended('rl72-media-lifecycle:'||p_workspace::text,0));
  SELECT source_output_days INTO retention_days FROM app.creative_media_retention_settings WHERE workspace_id=p_workspace;
- UPDATE app.creative_media_source_videos erased_source SET file_name='Deleted video' WHERE erased_source.workspace_id=p_workspace AND erased_source.file_name<>'Deleted video' AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=erased_source.id);
- UPDATE app.creative_media_edit_projects p SET plan='{"erased":true}'::jsonb WHERE p.workspace_id=p_workspace AND p.plan<>'{"erased":true}'::jsonb AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=p.source_id);
- UPDATE app.creative_media_object_uploads u SET metadata='{"erased":true}'::jsonb WHERE u.workspace_id=p_workspace AND u.metadata<>'{"erased":true}'::jsonb AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=u.id);
- IF p_ack_id IS NOT NULL THEN UPDATE app.creative_media_erasures SET erased_at=clock_timestamp() WHERE workspace_id=p_workspace AND id=p_ack_id AND kind=p_ack_kind;RETURN '[]'::jsonb;END IF;
+ IF p_ack_id IS NULL THEN
  INSERT INTO app.creative_media_erasures(workspace_id,id,kind,reason) SELECT p_workspace,id,'source','retention' FROM app.creative_media_source_videos candidate WHERE workspace_id=p_workspace AND retention_days IS NOT NULL AND created_at<clock_timestamp()-make_interval(days=>retention_days) AND NOT EXISTS(SELECT 1 FROM app.creative_media_erasures existing WHERE existing.workspace_id=p_workspace AND existing.kind='source' AND existing.id=candidate.id) ORDER BY created_at LIMIT 3 ON CONFLICT DO NOTHING;
  INSERT INTO app.creative_media_erasures(workspace_id,id,kind,reason) SELECT p_workspace,id,'local_output','retention' FROM app.creative_media_local_render_outputs candidate WHERE workspace_id=p_workspace AND retention_days IS NOT NULL AND created_at<clock_timestamp()-make_interval(days=>retention_days) AND NOT EXISTS(SELECT 1 FROM app.creative_media_erasures existing WHERE existing.workspace_id=p_workspace AND existing.kind='local_output' AND existing.id=candidate.id) ORDER BY created_at LIMIT 3 ON CONFLICT DO NOTHING;
  INSERT INTO app.creative_media_erasures(workspace_id,id,kind,reason) SELECT p_workspace,o.id,'local_output','retention' FROM app.creative_media_local_render_outputs o JOIN app.creative_media_local_render_jobs j ON j.workspace_id=o.workspace_id AND j.id=o.job_id JOIN app.creative_media_erasures e ON e.workspace_id=j.workspace_id AND e.id=j.source_id AND e.kind='source' WHERE o.workspace_id=p_workspace ON CONFLICT DO NOTHING;
+ END IF;
+ UPDATE app.creative_media_source_videos erased_source SET file_name='Deleted video' WHERE erased_source.workspace_id=p_workspace AND erased_source.file_name<>'Deleted video' AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=erased_source.id);
+ UPDATE app.creative_media_edit_projects p SET plan='{"erased":true}'::jsonb WHERE p.workspace_id=p_workspace AND p.plan<>'{"erased":true}'::jsonb AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=p.source_id);
+ UPDATE app.creative_media_object_uploads u SET metadata=jsonb_build_object('erased',true,'mime',u.metadata->>'mime') WHERE u.workspace_id=p_workspace AND u.metadata->>'erased' IS DISTINCT FROM 'true' AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=u.id);
+ IF p_ack_id IS NOT NULL THEN
+  UPDATE app.creative_media_erasures SET erased_at=coalesce(erased_at,clock_timestamp())
+   WHERE workspace_id=p_workspace AND id=p_ack_id AND kind=p_ack_kind;
+  RETURN '[]'::jsonb;
+ END IF;
  UPDATE app.creative_media_local_render_jobs j SET state='failed',claim_token=coalesce(claim_token,gen_random_uuid()),error_code='source_changed',updated_at=clock_timestamp() WHERE j.workspace_id=p_workspace AND j.state IN('queued','claimed') AND EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=j.source_id);
  FOR erasure_rec IN SELECT * FROM app.creative_media_erasures WHERE workspace_id=p_workspace AND erased_at IS NULL ORDER BY created_at LIMIT 10 FOR UPDATE SKIP LOCKED LOOP
  blob:=NULL;

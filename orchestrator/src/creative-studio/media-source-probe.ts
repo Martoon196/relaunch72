@@ -18,6 +18,15 @@ export interface VideoProbe {
   readonly frameRate?:number; readonly videoCodec?:string;readonly audioPresent?:boolean;
   readonly rejectionCode?:'unsupported'|'malformed'|'tool_unavailable'|'probe_failed';
 }
+/** The MOV demuxer also accepts QuickTime and 3GP. Check the measured MP4 brand. */
+export function decodeMp4Ffprobe(input:unknown):VideoProbe {
+  const format=(input as {format?:{format_name?:string;tags?:{major_brand?:string}}}|null)?.format;
+  if(typeof format?.format_name!=='string'||!format.format_name.split(',').includes('mp4')
+    ||!/^(iso[m2-9]|mp4[12]|avc1|M4V |MSNV|dash)$/u.test(format.tags?.major_brand??''))
+    return {status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode:'unsupported'};
+  return decodeFfprobe(input);
+}
+export const MP4_PROBE_FIELDS='format=duration,format_name:format_tags=major_brand:stream=codec_type,codec_name,width,height,avg_frame_rate';
 export function decodeFfprobe(input:unknown):VideoProbe {
   const fail=(rejectionCode:NonNullable<VideoProbe['rejectionCode']>):VideoProbe=>
     ({status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode});
@@ -44,8 +53,8 @@ export function decodeFfprobe(input:unknown):VideoProbe {
 export async function ffprobeFromBytes(bytes:Buffer,executable='ffprobe'):Promise<VideoProbe> {
   if(bytes.length<1024||bytes.length>20_000_000)throw new SeoBlogError(400,'Source size exceeds private blob limit');
   return new Promise(resolve=>{
-    const args=['-v','error','-protocol_whitelist','pipe','-format_whitelist','mov,matroska,webm','-max_alloc','67108864','-threads','1','-codec_whitelist','h264,aac,pcm_s16le','-show_entries',
-      'format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate','-of','json','-i','pipe:0'];
+    const args=['-v','error','-protocol_whitelist','pipe','-format_whitelist','mov','-max_alloc','67108864','-threads','1','-codec_whitelist','h264,aac,pcm_s16le','-show_entries',
+      MP4_PROBE_FIELDS,'-of','json','-i','pipe:0'];
     let out='',err='',done=false;
     const child=spawn('prlimit',['--as=402653184','--cpu=12','--nofile=64','--',executable,...args],{shell:false,stdio:['pipe','pipe','pipe'],timeout:15_000});
     const finish=(probe:VideoProbe)=>{
@@ -56,20 +65,34 @@ export async function ffprobeFromBytes(bytes:Buffer,executable='ffprobe'):Promis
     child.on('error',()=>finish({status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode:'tool_unavailable'}));
     child.on('close',code=>{
       if(code!==0||out.length>100_000)return finish({status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode:'probe_failed'});
-      try{finish(decodeFfprobe(JSON.parse(out)));}catch{finish({status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode:'malformed'});}
+      try{finish(decodeMp4Ffprobe(JSON.parse(out)));}catch{finish({status:'rejected',checkerVersion:VIDEO_PROBE_VERSION,rejectionCode:'malformed'});}
     });
     child.stdin.on('error',()=>{});
     child.stdin.end(bytes);
   });
 }
+export type ProbeWorkerResult = {status:VideoProbe['status']|'retry_pending'|'probe_failed';replayed:boolean};
+type ProbeTransaction = import('../db/transaction.js').DbTransaction;
+export async function claimVideoProbe(db:ProbeTransaction, workspace:string, source:string, storage:'pg_blob'|'private_object') {
+  return (await db.query<{token:string|null}>(
+    'SELECT app_private.creative_media_video_probe_claim($1,$2,$3) AS token',[workspace,source,storage])).rows[0]!.token;
+}
+export async function recordVideoProbe(db:ProbeTransaction, workspace:string, source:string, token:string, sha:string, check:VideoProbe) {
+  return (await db.query<{value:ProbeWorkerResult}>(
+    'SELECT app_private.creative_media_video_probe_record($1,$2,$3,$4,$5) AS value',
+    [workspace,source,token,sha,JSON.stringify(check)])).rows[0]!.value;
+}
+
 export class PgVideoSourceProbeWorker {
   constructor(private readonly pool:Pick<Pool,'connect'>,private readonly requestId:string){}
   private tx<T>(workspaceId:string,callback:(db:import('../db/transaction.js').DbTransaction)=>Promise<T>){
     return withTransaction(this.pool,{actorKind:'worker',workspaceId,requestId:this.requestId},callback);
   }
   async run(workspaceId:string,sourceId:string,probe:(bytes:Buffer)=>Promise<VideoProbe>=ffprobeFromBytes):
-    Promise<{status:VideoProbe['status'];replayed:boolean}> {
+    Promise<ProbeWorkerResult> {
     if(!UUID.test(workspaceId)||!UUID.test(sourceId))throw new SeoBlogError(400,'Invalid source identity');
+    const token=await this.tx(workspaceId,db=>claimVideoProbe(db,workspaceId,sourceId,'pg_blob'));
+    if(!token)throw new SeoBlogError(409,'This video is being checked or no longer needs a check');
     const row=await this.tx(workspaceId,async db=>(await db.query<{
       mime:string;source_sha256:string;raw_bytes:Buffer
     }>('SELECT * FROM app_private.creative_media_video_probe_source($1,$2)',[workspaceId,sourceId])).rows[0]);
@@ -86,9 +109,6 @@ export class PgVideoSourceProbeWorker {
           ...(check.audioPresent?[{codec_type:'audio'}]:[])]});
       if(clean.status!=='verified_technical')throw new SeoBlogError(422,'Probe returned invalid technical metadata');
     }
-    const result=await this.tx(workspaceId,async db=>(await db.query<{v:{status:VideoProbe['status'];replayed:boolean}}>(
-      'SELECT app_private.creative_media_video_probe_record($1,$2,$3,$4) AS v',
-      [workspaceId,sourceId,actual,JSON.stringify(check)])).rows[0]!.v);
-    return result;
+    return this.tx(workspaceId,db=>recordVideoProbe(db,workspaceId,sourceId,token,actual,check));
   }
 }

@@ -34,7 +34,7 @@ BEGIN
  IF p_action='begin' THEN
   IF coalesce(p_input->>'byteLength','')!~'^[0-9]{4,10}$' OR (p_input->>'byteLength')::bigint NOT BETWEEN 1024 AND 1073741824
    OR coalesce(p_input->>'sha256','')!~'^[a-f0-9]{64}$' OR p_input->>'rightsConfirmed' IS DISTINCT FROM 'true'
-   OR coalesce(p_input->>'rights','') NOT IN('owned','licensed') OR coalesce(p_input->>'mime','') NOT IN('video/mp4','video/webm')
+   OR coalesce(p_input->>'rights','') NOT IN('owned','licensed') OR p_input->>'mime' IS DISTINCT FROM 'video/mp4'
    OR length(coalesce(p_input->>'fileName','')) NOT BETWEEN 1 AND 160 OR p_input->>'fileName'~'[[:cntrl:]<>/\\]'
    OR (p_input->>'mime'='video/mp4' AND lower(right(p_input->>'fileName',4))<>'.mp4')
    OR (p_input->>'mime'='video/webm' AND lower(right(p_input->>'fileName',5))<>'.webm')
@@ -55,7 +55,7 @@ BEGIN
  key:=p_workspace::text||'/'||p_id::text||'/'||u.sha256||CASE WHEN u.metadata->>'mime'='video/mp4' THEN '.mp4' ELSE '.webm' END;
  IF p_action='cancel' THEN
   IF u.state='completed' THEN RAISE EXCEPTION 'Completed source cannot be cancelled as an upload' USING ERRCODE='55000'; END IF;
-  UPDATE app.creative_media_object_uploads SET state='cancelled' WHERE workspace_id=p_workspace AND id=p_id RETURNING * INTO u;
+  UPDATE app.creative_media_object_uploads SET state='cancelled',metadata=jsonb_build_object('erased',true,'mime',u.metadata->>'mime') WHERE workspace_id=p_workspace AND id=p_id RETURNING * INTO u;
  ELSIF p_action='complete' THEN
   IF u.state='cancelled' OR (u.state='uploading' AND u.expires_at<=clock_timestamp()) THEN RAISE EXCEPTION 'Object upload closed or expired' USING ERRCODE='55000'; END IF;
   -- Bytes are independently checked by the private filesystem service and later worker probe.
@@ -104,7 +104,8 @@ BEGIN
    CONTINUE;
   END IF;
   IF NOT EXISTS(SELECT 1 FROM app.creative_media_source_videos WHERE workspace_id=p_workspace AND id=u.id) THEN
-   UPDATE app.creative_media_object_uploads SET state='cancelled',last_cleanup_at=clock_timestamp() WHERE workspace_id=p_workspace AND id=u.id;
+   UPDATE app.creative_media_object_uploads SET state='cancelled',last_cleanup_at=clock_timestamp(),
+    metadata=jsonb_build_object('erased',true,'mime',u.metadata->>'mime') WHERE workspace_id=p_workspace AND id=u.id;
    result:=result||jsonb_build_array(jsonb_build_object('workspaceId',p_workspace,'sourceId',u.id,'sha256',u.sha256,'byteLength',u.byte_length,'mime',u.metadata->>'mime',
     'objectKey',p_workspace::text||'/'||u.id::text||'/'||u.sha256||CASE WHEN u.metadata->>'mime'='video/mp4' THEN '.mp4' ELSE '.webm' END));
   END IF;

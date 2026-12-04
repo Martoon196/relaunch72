@@ -48,8 +48,41 @@ CREATE TRIGGER creative_media_video_probes_immutable
  FOR EACH ROW EXECUTE FUNCTION app_private.seo_blog_append_only();
 INSERT INTO app_private.workspace_table_registry(schema_name,table_name,workspace_column)
  VALUES('app','creative_media_video_probes','workspace_id');
+CREATE TABLE app.creative_media_probe_retries(workspace_id uuid NOT NULL,source_id uuid NOT NULL,attempts integer NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),retry_at timestamptz NOT NULL DEFAULT clock_timestamp(),last_error text,claim_token uuid,PRIMARY KEY(workspace_id,source_id),FOREIGN KEY(workspace_id,source_id) REFERENCES app.creative_media_source_videos(workspace_id,id));
+ALTER TABLE app.creative_media_probe_retries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.creative_media_probe_retries FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON app.creative_media_probe_retries FROM PUBLIC,r72_worker,r72_content_command,r72_web;
+CREATE POLICY probe_retries_owner ON app.creative_media_probe_retries FOR ALL TO r72_owner USING(true) WITH CHECK(true);
+CREATE POLICY probe_retries_worker ON app.creative_media_probe_retries FOR ALL TO r72_native_video_definer USING(workspace_id=app_private.current_workspace_id()) WITH CHECK(workspace_id=app_private.current_workspace_id());
+GRANT SELECT,INSERT,UPDATE ON app.creative_media_probe_retries TO r72_native_video_definer;
+INSERT INTO app_private.workspace_table_registry(schema_name,table_name,workspace_column) VALUES('app','creative_media_probe_retries','workspace_id');
+CREATE POLICY probe_retries_studio_read ON app.creative_media_probe_retries
+ FOR SELECT TO r72_creative_studio_definer USING(workspace_id=app_private.current_workspace_id());
+GRANT SELECT(workspace_id,source_id,attempts,retry_at,last_error) ON app.creative_media_probe_retries TO r72_creative_studio_definer;
 GRANT CREATE ON SCHEMA app_private TO r72_native_video_definer;
 SET LOCAL ROLE r72_native_video_definer;
+CREATE FUNCTION app_private.creative_media_video_probe_claim(p_workspace uuid,p_source uuid,p_storage text)
+RETURNS uuid LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $f$
+DECLARE token uuid;
+BEGIN
+ IF app_private.current_actor_kind() IS DISTINCT FROM 'worker'
+  OR app_private.current_workspace_id() IS DISTINCT FROM p_workspace THEN
+  RAISE EXCEPTION 'Trusted scoped worker required' USING ERRCODE='42501'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended('rl72-media-lifecycle:'||p_workspace::text,0));
+ INSERT INTO app.creative_media_probe_retries(workspace_id,source_id,attempts,retry_at,last_error,claim_token)
+ SELECT p_workspace,s.id,1,clock_timestamp()+interval '1 minute','file_unavailable',gen_random_uuid()
+ FROM app.creative_media_source_videos s
+ WHERE s.workspace_id=p_workspace AND s.id=p_source AND s.storage_kind=p_storage
+  AND NOT EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=p_source)
+  AND NOT EXISTS(SELECT 1 FROM app.creative_media_video_probes p WHERE p.workspace_id=p_workspace AND p.source_id=p_source)
+ ON CONFLICT(workspace_id,source_id) DO UPDATE SET attempts=creative_media_probe_retries.attempts+1,
+  retry_at=clock_timestamp()+interval '1 minute',last_error='file_unavailable',claim_token=excluded.claim_token
+ WHERE creative_media_probe_retries.attempts<3 AND creative_media_probe_retries.retry_at<=clock_timestamp()
+ RETURNING claim_token INTO token;
+ RETURN token;
+END $f$;
+REVOKE ALL ON FUNCTION app_private.creative_media_video_probe_claim(uuid,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app_private.creative_media_video_probe_claim(uuid,uuid,text) TO r72_worker;
 CREATE FUNCTION app_private.creative_media_video_probe_source(p_workspace uuid,p_source uuid)
 RETURNS TABLE(mime text,source_sha256 text,raw_bytes bytea)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $f$
@@ -62,18 +95,24 @@ BEGIN
   ON b.workspace_id=s.workspace_id AND b.id=s.blob_id
  WHERE s.workspace_id=p_workspace AND s.id=p_source AND s.state='awaiting_probe'
    AND s.sha256=encode(public.digest(b.bytes,'sha256'),'hex')
+   AND NOT EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=p_source)
    AND s.sha256=encode(b.sha256,'hex') AND s.byte_length=octet_length(b.bytes)
    AND NOT EXISTS(SELECT 1 FROM app.creative_media_video_probes p
      WHERE p.workspace_id=p_workspace AND p.source_id=p_source);
 END $f$;
 CREATE FUNCTION app_private.creative_media_video_probe_record(
- p_workspace uuid,p_source uuid,p_source_sha text,p_check jsonb)
+ p_workspace uuid,p_source uuid,p_claim uuid,p_source_sha text,p_check jsonb)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $f$
 DECLARE s app.creative_media_source_videos; result app.creative_media_video_probes;
-  status text; code text; duration bigint; w integer; h integer; fps numeric; codec text; audio boolean; checker text;
+  attempt app.creative_media_probe_retries; status text; code text; duration bigint; w integer; h integer; fps numeric; codec text; audio boolean; checker text;
 BEGIN
  IF app_private.current_actor_kind()<>'worker' OR app_private.current_workspace_id() IS DISTINCT FROM p_workspace
  THEN RAISE EXCEPTION 'Trusted scoped worker required' USING ERRCODE='42501'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended('rl72-media-lifecycle:'||p_workspace::text,0));
+ SELECT * INTO attempt FROM app.creative_media_probe_retries WHERE workspace_id=p_workspace AND source_id=p_source FOR UPDATE;
+ IF p_claim IS NULL OR attempt.claim_token IS DISTINCT FROM p_claim OR attempt.retry_at<=clock_timestamp()
+  OR EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='source' AND e.id=p_source) THEN
+  RAISE EXCEPTION 'Video check is no longer current' USING ERRCODE='55000'; END IF;
  IF p_check IS NULL OR jsonb_typeof(p_check)<>'object' OR octet_length(p_check::text)>1500
  THEN RAISE EXCEPTION 'Invalid probe receipt' USING ERRCODE='22023'; END IF;
  status:=p_check->>'status';code:=p_check->>'rejectionCode';
@@ -91,13 +130,21 @@ BEGIN
   duration:=(p_check->>'durationMs')::bigint;w:=(p_check->>'width')::int;h:=(p_check->>'height')::int;
   fps:=(p_check->>'frameRate')::numeric;codec:=p_check->>'videoCodec';audio:=(p_check->>'audioPresent')::boolean;
  ELSIF status='rejected' THEN
-  IF code NOT IN('unsupported','malformed','tool_unavailable','probe_failed')
+  IF code IS NULL OR code NOT IN('unsupported','malformed','tool_unavailable','probe_failed')
   THEN RAISE EXCEPTION 'Known safe rejection code required' USING ERRCODE='22023'; END IF;
  ELSE RAISE EXCEPTION 'Unsupported probe status' USING ERRCODE='22023'; END IF;
  SELECT * INTO s FROM app.creative_media_source_videos
   WHERE workspace_id=p_workspace AND id=p_source;
  IF s.id IS NULL OR s.sha256 IS DISTINCT FROM p_source_sha THEN
   RAISE EXCEPTION 'Unmatched source bytes' USING ERRCODE='42501'; END IF;
+ IF code IN('tool_unavailable','probe_failed') THEN
+  UPDATE app.creative_media_probe_retries SET claim_token=NULL,last_error=code,
+   retry_at=clock_timestamp()+CASE WHEN attempt.attempts=1 THEN interval '1 minute' ELSE interval '5 minutes' END
+   WHERE workspace_id=p_workspace AND source_id=p_source;
+  RETURN jsonb_build_object('replayed',false,'status',CASE WHEN attempt.attempts>=3 THEN 'probe_failed' ELSE 'retry_pending' END);
+ END IF;
+ UPDATE app.creative_media_probe_retries SET claim_token=NULL,last_error=NULL
+  WHERE workspace_id=p_workspace AND source_id=p_source;
  INSERT INTO app.creative_media_video_probes(workspace_id,source_id,source_sha256,status,
    duration_ms,width,height,frame_rate,video_codec,audio_present,rejection_code,checker_version)
  VALUES(p_workspace,p_source,p_source_sha,status,duration,w,h,fps,codec,audio,code,checker)
@@ -116,9 +163,9 @@ BEGIN
  RETURN jsonb_build_object('replayed',false,'status',result.status);
 END $f$;
 REVOKE ALL ON FUNCTION app_private.creative_media_video_probe_source(uuid,uuid),
- app_private.creative_media_video_probe_record(uuid,uuid,text,jsonb) FROM PUBLIC;
+ app_private.creative_media_video_probe_record(uuid,uuid,uuid,text,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app_private.creative_media_video_probe_source(uuid,uuid),
- app_private.creative_media_video_probe_record(uuid,uuid,text,jsonb) TO r72_worker;
+ app_private.creative_media_video_probe_record(uuid,uuid,uuid,text,jsonb) TO r72_worker;
 RESET ROLE;
 SET LOCAL ROLE r72_owner;
 REVOKE CREATE ON SCHEMA app_private FROM r72_native_video_definer;

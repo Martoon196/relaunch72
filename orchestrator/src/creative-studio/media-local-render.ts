@@ -12,9 +12,9 @@ import {captionWidth} from './media-caption-font.js';
 import {fileURLToPath} from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { SeoBlogError } from '../seo-blog/types.js';
 import { checkVideoEditPlan, videoEditDigest, type VideoEditPlan, type VideoCanvas } from './media-edit-plan.js';
 import {PrivateMediaFiles,type PrivateMediaObject} from './media-private-files.js';
@@ -126,36 +126,74 @@ export function localRenderFilterGraph(
   };
 }
 
-async function runFFmpeg(binary: string, args: readonly string[]): Promise<void> {
+const segmentDeadlineSeconds=240;
+const renderTempGraceMs=10*60_000;
+
+/** Sweep stale directories owned by the worker account, including pre-repair renders. */
+export async function sweepMediaRenderTemps(root=tmpdir(),now=Date.now()):Promise<number> {
+  const uid=process.getuid?.();
+  let removed=0;
+  for(const entry of await readdir(root,{withFileTypes:true})){
+    if(removed>=16)break;
+    if(!entry.isDirectory()||!/^rl72-(local|object)-render-[A-Za-z0-9]{6}$/u.test(entry.name))continue;
+    const path=join(root,entry.name);
+    const info=await lstat(path).catch((error:NodeJS.ErrnoException)=>{
+      if(error.code!=='ENOENT')throw error;
+      return null;
+    });
+    if(!info?.isDirectory()||(uid!==undefined&&(info.uid!==uid||(info.mode&0o077)!==0))
+      ||now-info.mtimeMs<renderTempGraceMs)continue;
+    await rm(path,{recursive:true,force:true,maxRetries:2});
+    removed++;
+  }
+  return removed;
+}
+
+async function runFFmpeg(binary: string, args: readonly string[], signal?:AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
-    let settled = false, stderr = '';
-    const child = spawn('prlimit', ['--as=1073741824', '--cpu=180', '--nofile=64', '--', binary, ...args], {
-      shell: false, stdio: ['ignore', 'ignore', 'pipe'],
+    let failure:Error|undefined, diagnosticBytes=0;
+    // The deadline runs outside Node and still applies if the worker is killed.
+    const child = spawn('timeout', ['--signal=KILL',String(segmentDeadlineSeconds),
+      'prlimit','--as=1073741824','--cpu=180','--nofile=64','--',binary,...args], {
+      shell: false, detached:true, stdio: ['ignore', 'ignore', 'pipe'],
     });
-    const memoryWatch=setInterval(()=>{if(!child.pid)return;readFile('/proc/'+child.pid+'/status','utf8').then(status=>{const rss=Number(status.match(/^VmRSS:\s+(\d+)/mu)?.[1]??0);if(rss>262144){child.kill('SIGKILL');finish(new SeoBlogError(413,'Native renderer exceeded memory budget'));}}).catch(()=>{});},100);
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      fail(new SeoBlogError(504, 'Native render exceeded the safe processing deadline'));
-    }, 240_000);
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      clearInterval(memoryWatch);
-      if (error) reject(error);
-      else resolve();
-    };
-    const fail = (e: Error) => finish(e);
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-      if (stderr.length > 32_000) {
-        child.kill('SIGKILL');
-        fail(new SeoBlogError(502, 'Native renderer exceeded diagnostic limits'));
+    const stop=(error:Error)=>{
+      if(failure)return;
+      failure=error;
+      if(child.pid&&child.exitCode===null&&child.signalCode===null){
+        try{process.kill(-child.pid,'SIGKILL');}
+        catch{child.kill('SIGKILL');}
       }
+    };
+    const abort=()=>stop(new SeoBlogError(409,'Video is no longer available to create'));
+    signal?.addEventListener('abort',abort,{once:true});
+    if(signal?.aborted)abort();
+    const memoryWatch=setInterval(async()=>{
+      if(!child.pid||failure)return;
+      try{
+        const children=await readFile(`/proc/${child.pid}/task/${child.pid}/children`,'utf8');
+        const rss=await Promise.all(children.trim().split(/\s+/u).filter(pid=>/^\d+$/u.test(pid)).map(async pid=>{
+          const status=await readFile(`/proc/${pid}/status`,'utf8');
+          return Number(status.match(/^VmRSS:\s+(\d+)/mu)?.[1]??0);
+        }));
+        if(rss.reduce((a,b)=>a+b,0)>262144)stop(new SeoBlogError(413,'Native renderer exceeded memory budget'));
+      }catch{/* The subprocess can exit while /proc is being read. */}
+    },100);
+    child.stderr.on('data',(chunk:Buffer)=>{
+      diagnosticBytes+=chunk.length;
+      if(diagnosticBytes>32_000)stop(new SeoBlogError(502,'Native renderer exceeded diagnostic limits'));
     });
-    child.on('error', () => fail(new SeoBlogError(503, 'Native renderer executable is unavailable')));
-    child.on('close', code => finish(code === 0 ? undefined :
-      new SeoBlogError(502, 'Native renderer failed on the private, checked timeline')));
+    child.on('error',()=>{failure??=new SeoBlogError(503,'Native renderer executable is unavailable');});
+    child.on('close',(code,exitSignal)=>{
+      clearInterval(memoryWatch);
+      signal?.removeEventListener('abort',abort);
+      if(failure)reject(failure);
+      else if(code===0)resolve();
+      else if(code===124||code===137||exitSignal==='SIGKILL')reject(new SeoBlogError(504,'Native render exceeded the safe processing deadline'));
+      else if(code===126||code===127)reject(new SeoBlogError(503,'Native renderer executable is unavailable'));
+      else reject(new SeoBlogError(502,'Native renderer failed on the private, checked timeline'));
+    });
   });
 }
 
@@ -167,7 +205,7 @@ async function runFFmpeg(binary: string, args: readonly string[]): Promise<void>
 export async function renderLocalVideo(
   source: LocalRenderSource, plan: VideoEditPlan,
   opts: { ffmpeg?: string; measure?: (bytes: Buffer) => Promise<VideoProbe>;
-    render?: (binary: string, args: readonly string[]) => Promise<void> } = {},
+    render?: (binary: string, args: readonly string[]) => Promise<void>; signal?:AbortSignal } = {},
 ): Promise<LocalRenderOutput> {
   if (!Buffer.isBuffer(source.bytes) || source.bytes.length < 1024
     || source.bytes.length > LOCAL_RENDER_MAX_BYTES || sha(source.bytes) !== source.sha256)
@@ -191,7 +229,6 @@ export async function renderLocalVideo(
   const dir = await mkdtemp(join(tmpdir(), 'rl72-local-render-'));
   try {
     const inputPath = join(dir, 'source.mp4');
-    const outputPath = join(dir, 'candidate.mp4');
     await writeFile(inputPath, source.bytes, {flag:'wx',mode:0o600});
     return await renderInputFile(inputPath,dir,source.sha256,checked,measured,measure,opts);
   } finally {
@@ -200,8 +237,14 @@ export async function renderLocalVideo(
 }
 
 async function renderInputFile(inputPath:string,dir:string,sourceSha256:string,checked:VideoEditPlan,measured:VideoProbe,
- measure:(bytes:Buffer)=>Promise<VideoProbe>,opts:{ffmpeg?:string;render?:(binary:string,args:readonly string[])=>Promise<void>}):Promise<LocalRenderOutput>{
+ measure:(bytes:Buffer)=>Promise<VideoProbe>,opts:{ffmpeg?:string;render?:(binary:string,args:readonly string[])=>Promise<void>;signal?:AbortSignal}):Promise<LocalRenderOutput>{
  assertLocalRenderCapacity(checked);
+ const encode=async(args:readonly string[])=>{
+  opts.signal?.throwIfAborted();
+  const now=new Date();
+  await utimes(dir,now,now);
+  await (opts.render??runFFmpeg)(opts.ffmpeg??'ffmpeg',args,opts.signal);
+ };
  try{for(const font of ['DejaVuSans.ttf','DejaVuSansMono-Bold.ttf'])if(!(await stat(FONT_ROOT+font)).isFile())throw Error('Font missing');}
  catch{throw new SeoBlogError(503,'Video caption font is temporarily unavailable. We will retry.');}
  const bitrate=localRenderBitrate(checked);
@@ -209,7 +252,7 @@ async function renderInputFile(inputPath:string,dir:string,sourceSha256:string,c
     const captionFiles: string[] = [];
     for (const [i, clip] of checked.clips.entries()) {
       const path = join(dir,`caption-${i}.txt`);
-      const content = wrappedVideoCaption(clip.caption,localRenderDimensions(checked.canvas).width);
+      const content = wrappedVideoCaption(clip.caption.normalize('NFC'),localRenderDimensions(checked.canvas).width);
       if (content) await writeFile(path, content, {flag:'wx',mode:0o600});
       captionFiles.push(path);
     }
@@ -223,22 +266,24 @@ async function renderInputFile(inputPath:string,dir:string,sourceSha256:string,c
       const single=localRenderFilterGraph({...checked,clips:[{...clip,startMs:0,endMs:clip.endMs-clip.startMs}],disclosure:checked.disclosure},Math.max(1000,clip.endMs-clip.startMs),measured.audioPresent===true,[captionFiles[i]!]);
       const args=['-hide_banner','-nostdin','-loglevel','error','-y','-max_alloc','67108864',
         '-threads','1','-filter_complex_threads','1','-protocol_whitelist','file,pipe',
-        '-format_whitelist','mov,matroska,webm','-codec_whitelist','h264,aac,pcm_s16le',
+        '-format_whitelist','mov','-codec_whitelist','h264,aac,pcm_s16le',
         '-ss',String(clip.startMs/1000),'-t',String(duration),'-i',inputPath,
         '-filter_complex',single.graph,'-map','[v]','-map','[a]',
         '-c:v','libx264','-preset','veryfast','-b:v',String(bitrate),'-maxrate',String(bitrate),'-bufsize',String(bitrate*2),'-pix_fmt','yuv420p',
         '-x264-params','threads=1:lookahead_threads=1:rc-lookahead=4',
         '-c:a','aac','-b:a','96k','-ac','2','-ar','44100','-threads','1',
         '-fs',String(LOCAL_RENDER_MAX_BYTES),segmentPath];
-      await (opts.render??runFFmpeg)(opts.ffmpeg??'ffmpeg',args);
+      await encode(args);
       if((await stat(segmentPath)).size>=LOCAL_RENDER_MAX_BYTES)throw new SeoBlogError(413,'Segment exceeds private output capacity');
       segments.push(segmentPath);
     }
     const list=join(dir,'segments.txt');
-    await writeFile(list,segments.map(path=>`file '${safe(path.split('/').at(-1)!)}'`).join('\n'),{flag:'wx',mode:0o600});
-    await (opts.render??runFFmpeg)(opts.ffmpeg??'ffmpeg',['-hide_banner','-nostdin','-loglevel','error','-y',
+    await writeFile(list,segments.map(path=>`file '${safe(basename(path))}'`).join('\n'),{flag:'wx',mode:0o600});
+    await encode(['-hide_banner','-nostdin','-loglevel','error','-y',
       '-max_alloc','67108864','-threads','1','-f','concat','-safe','1','-protocol_whitelist','file,pipe',
-      '-i',list,'-c','copy','-fs',String(LOCAL_RENDER_MAX_BYTES),'-movflags','+faststart',outputPath]);
+      '-i',list,'-c','copy',
+      // Leave room for the final video frame and AAC packet at the five-minute cap.
+      '-t','299.9','-fs',String(LOCAL_RENDER_MAX_BYTES),'-movflags','+faststart',outputPath]);
     const info = await stat(outputPath);
     if (info.size < 1024 || info.size >= LOCAL_RENDER_MAX_BYTES)
       throw new SeoBlogError(413, 'Native output is incomplete or exceeds private storage capacity');
@@ -248,7 +293,7 @@ async function renderInputFile(inputPath:string,dir:string,sourceSha256:string,c
     const outputProbe = await measure(bytes);
     if (outputProbe.status!=='verified_technical' || outputProbe.videoCodec!=='h264'
       || outputProbe.width !== graph.dimensions.width || outputProbe.height !== graph.dimensions.height
-      || outputProbe.durationMs === undefined
+      || outputProbe.durationMs === undefined || outputProbe.durationMs>300_000
       || Math.abs(outputProbe.durationMs-graph.expectedDurationMs)>1500)
       throw new SeoBlogError(422, 'Rendered output did not pass an independent technical probe');
     return {
@@ -263,13 +308,13 @@ async function renderInputFile(inputPath:string,dir:string,sourceSha256:string,c
 }
 
 /** Streaming large-source path; private source bytes never enter a whole-file Buffer. */
-export async function renderLocalVideoFile(files:PrivateMediaFiles,object:PrivateMediaObject,probe:VideoProbe,plan:VideoEditPlan):Promise<LocalRenderOutput>{
+export async function renderLocalVideoFile(files:PrivateMediaFiles,object:PrivateMediaObject,probe:VideoProbe,plan:VideoEditPlan,signal?:AbortSignal):Promise<LocalRenderOutput>{
  assertLocalRenderCapacity(plan);
  const input=await files.verify(object),fresh=await probePrivateMediaFile(input);
  if(fresh.status==='rejected'&&['probe_failed','tool_unavailable'].includes(fresh.rejectionCode??''))throw new SeoBlogError(503,'Video check is temporarily unavailable. We will retry.');
  if(fresh.status!=='verified_technical'||probe.status!=='verified_technical'||fresh.checkerVersion!==probe.checkerVersion
   ||fresh.durationMs!==probe.durationMs||fresh.width!==probe.width||fresh.height!==probe.height||fresh.videoCodec!==probe.videoCodec||fresh.audioPresent!==probe.audioPresent)throw new SeoBlogError(409,'Exact independently measured object source required');
  const dir=await mkdtemp(join(tmpdir(),'rl72-object-render-'));
- try{return await renderInputFile(input.path,dir,input.sha256,checkVideoEditPlan(plan),fresh,ffprobeFromBytes,{});}
+ try{return await renderInputFile(input.path,dir,input.sha256,checkVideoEditPlan(plan),fresh,ffprobeFromBytes,{signal});}
  finally{await rm(dir,{recursive:true,force:true,maxRetries:2});}
 }

@@ -13,7 +13,7 @@ import {PgNativeVideoJitWorker} from '../../creative-studio/media-native-calenda
 import {PgMediaRetentionWorker} from '../../creative-studio/media-retention.js';
 import {PrivateMediaFiles} from '../../creative-studio/media-private-files.js';
 import {PgPrivateObjectProbeWorker,PgPrivateObjectCleanupWorker} from '../../creative-studio/media-object-sources.js';
-import {renderLocalVideoFile} from '../../creative-studio/media-local-render.js';
+import {renderLocalVideoFile,sweepMediaRenderTemps} from '../../creative-studio/media-local-render.js';
 import { randomUUID } from 'node:crypto';
 import { createWorkerDatabasePool } from '../../db/pool.js';
 import { PgVideoSourceProbeWorker } from '../../creative-studio/media-source-probe.js';
@@ -27,6 +27,7 @@ async function main():Promise<void>{
   workerCommandGate(process.env,action??'');
   if(action!=='serve'&&(!UUID.test(workspaceId??'')||(!['tick','cleanup-objects','attest-native'].includes(action??'')&&!UUID.test(id??''))))
     throw new Error('Exactly one workspace UUID and source/job UUID required.');
+  await sweepMediaRenderTemps();
   const pool=createWorkerDatabasePool(process.env);
   try{
     const requestId='rl72-media-worker-'+randomUUID();
@@ -35,22 +36,21 @@ async function main():Promise<void>{
       const object=files?await new PgPrivateObjectProbeWorker(pool,requestId,files).run(ws,record):null;
       return object??new PgVideoSourceProbeWorker(pool,requestId).run(ws,record);
     };
-    const objectRenderer=files?((object:import('../../creative-studio/media-private-files.js').PrivateMediaObject,probe:import('../../creative-studio/media-source-probe.js').VideoProbe,plan:import('../../creative-studio/media-edit-plan.js').VideoEditPlan)=>renderLocalVideoFile(files,object,probe,plan)):undefined;
+    const objectRenderer=files?((object:import('../../creative-studio/media-private-files.js').PrivateMediaObject,probe:import('../../creative-studio/media-source-probe.js').VideoProbe,plan:import('../../creative-studio/media-edit-plan.js').VideoEditPlan,signal?:AbortSignal)=>renderLocalVideoFile(files,object,probe,plan,signal)):undefined;
     if(action==='attest-native'){console.log('native proof observations:',await new PgNativeVideoJitWorker(pool,requestId).attest(workspaceId!));return;}
     if(action==='serve'){
       const controller=new AbortController(),stop=()=>controller.abort();process.once('SIGTERM',stop);process.once('SIGINT',stop);
       const discovery=new PgMediaServiceDiscovery(pool,requestId);
-      try{await runMediaService({workspaces:after=>discovery.workspaces(after),clickRetention:async()=>{},
+      try{await runMediaService({workspaces:after=>discovery.workspaces(after),sweepRenderTemps:sweepMediaRenderTemps,
        cleanup:async ws=>{if(process.env.RL72_MEDIA_NATIVE_CALENDAR_ENABLED==='true')await new PgNativeVideoJitWorker(pool,requestId).attest(ws);await new PgMediaRetentionWorker(pool,requestId,files).sweep(ws);if(files)await new PgPrivateObjectCleanupWorker(pool,requestId,files).sweep(ws,10);},
-       tick:ws=>runOfflineMediaTick(ws,{deferProbe:(w,id)=>new PgOfflineMediaDiscovery(pool,requestId).deferProbe(w,id),pending:(w,n)=>new PgOfflineMediaDiscovery(pool,requestId).pending(w,n),probe:probeSource,render:(w,id)=>runQueuedLocalRender(w,id,{ledger:new PgLocalRenderWorker(pool,requestId),renderer:renderLocalVideo,objectRenderer})},{limit:1,signal:controller.signal}),
+       tick:ws=>runOfflineMediaTick(ws,{pending:(w,n)=>new PgOfflineMediaDiscovery(pool,requestId).pending(w,n,!!files),probe:probeSource,render:(w,id)=>runQueuedLocalRender(w,id,{ledger:new PgLocalRenderWorker(pool,requestId),renderer:renderLocalVideo,objectRenderer})},{limit:1,signal:controller.signal}),
        onError:()=>console.error('Offline media batch held; retrying after bounded delay')},{signal:controller.signal});}
       finally{process.removeListener('SIGTERM',stop);process.removeListener('SIGINT',stop);}return;
     }
     if(action==='cleanup-objects'){if(!files)throw new Error('Private object storage unavailable');console.log('private object cleanup:',await new PgPrivateObjectCleanupWorker(pool,requestId,files).sweep(workspaceId!));return;}
     if(action==='tick'){
       const receipts=await runOfflineMediaTick(workspaceId!,{
-        deferProbe:(ws,id)=>new PgOfflineMediaDiscovery(pool,requestId).deferProbe(ws,id),
-        pending:(ws,n)=>new PgOfflineMediaDiscovery(pool,requestId).pending(ws,n),
+        pending:(ws,n)=>new PgOfflineMediaDiscovery(pool,requestId).pending(ws,n,!!files),
         probe:(ws,record)=>probeSource(ws,record),
         render:(ws,record)=>runQueuedLocalRender(ws,record,{ledger:new PgLocalRenderWorker(pool,requestId),renderer:renderLocalVideo,objectRenderer}),
       });console.log('offline media batch:',receipts);return;

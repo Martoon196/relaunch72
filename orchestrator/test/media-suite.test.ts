@@ -32,10 +32,12 @@ test('canonical handoff binds video digest, review and caption without granting 
  assert.equal(command.kind,'video');assert.equal(JSON.parse(command.content).distribution,'pending_canonical_review');
  assert.equal(command.blob.sha256,manifest.sha256);
  assert.throws(()=>localVideoDraftCommand({...input,outputSha256:'f'.repeat(64)},manifest,now),/Exact reviewed/);
- assert.throws(()=>localVideoDraftCommand(input,manifest,new Date(now.getTime()+15*60000)),/fresh private review/);
+ assert.throws(()=>localVideoDraftCommand(input,manifest,new Date(now.getTime()+15*60000)),/Review the private video again/);
 });
 test('workspace presentation exposes only actually integrated features and no invented prices or sales',()=>{
  const shell={csrf:'x',applicationName:'RL72',brands:[],creativeAvailable:true,tab:'creative',brand:{id:ws,name:'Brand'}} as never;
- const html=creativeMediaSuitePage(shell,{audience:'affiliate',counts:{products:2,sources:1,timelines:1,renders:0,reports:0},available:new Set(['products'])});
- assert.match(html,/RL72 Affiliate Studio/);assert.match(html,/Awaiting integration/);assert.doesNotMatch(html,/href="[^"]*\/billing"/);
+ const html=creativeMediaSuitePage(shell,{audience:'affiliate',counts:{products:2,sources:1,timelines:1,renders:0,reports:0},available:new Set(['sources'])});
+ assert.match(html,/RL72 Affiliate Studio/);assert.match(html,/Coming later/);
+ assert.match(html,/href="[^"]*\/sources"/);
+ assert.doesNotMatch(html,/href="[^"]*\/(billing|edits|local-renders)"/);
 });

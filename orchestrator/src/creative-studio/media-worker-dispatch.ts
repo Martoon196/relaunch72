@@ -5,7 +5,6 @@ import {SeoBlogError} from '../seo-blog/types.js';
 import {checkedEditId} from './media-edit-plan.js';
 export type OfflineMediaWork={kind:'probe'|'render-local';id:string};
 export interface MediaDispatchPorts {
- deferProbe?:(workspaceId:string,id:string)=>Promise<void>;
  pending:(workspaceId:string,limit:number)=>Promise<OfflineMediaWork[]>;
  probe:(workspaceId:string,id:string)=>Promise<unknown>;
  render:(workspaceId:string,id:string)=>Promise<{state:string}>;
@@ -28,18 +27,19 @@ export async function runOfflineMediaTick(workspace:string,ports:MediaDispatchPo
    let result:unknown;
    if(job.kind==='probe')result=await ports.probe(ws,job.id);
    else result=await ports.render(ws,job.id);
-   const state=(result as {state?:string}|null)?.state;
-   receipts.push({id:job.id,kind:job.kind,state:state==='reconciliation_required'?'reconciliation_required':state==='failed'?'held':'completed'});
-  }catch{if(job.kind==='probe'&&ports.deferProbe)await ports.deferProbe(ws,job.id);receipts.push({id:job.id,kind:job.kind,state:'held'});}
+   const receipt=result as {state?:string;status?:string}|null;
+   const state=receipt?.state??receipt?.status;
+   receipts.push({id:job.id,kind:job.kind,state:state==='reconciliation_required'?'reconciliation_required':
+    state==='failed'||state==='retry_pending'||state==='probe_failed'?'held':'completed'});
+  }catch{receipts.push({id:job.id,kind:job.kind,state:'held'});}
  }
  return receipts;
 }
 export class PgOfflineMediaDiscovery {
  constructor(private readonly pool:Pick<Pool,'connect'>,private readonly requestId:string){}
- deferProbe(workspaceId:string,id:string){return withTransaction(this.pool,{actorKind:'worker',workspaceId:checkedEditId(workspaceId),requestId:this.requestId},async t=>{await t.query('SELECT app_private.creative_media_probe_defer($1,$2)',[workspaceId,checkedEditId(id)]);});}
- pending(workspaceId:string,limit:number):Promise<OfflineMediaWork[]>{
+ pending(workspaceId:string,limit:number,includeObjects=true):Promise<OfflineMediaWork[]>{
   const ws=checkedEditId(workspaceId);
   if(!Number.isInteger(limit)||limit<1||limit>10)throw new SeoBlogError(400,'Bounded worker batch required');
-  return withTransaction(this.pool,{actorKind:'worker',workspaceId:ws,requestId:this.requestId},async t=>(await t.query<OfflineMediaWork>('SELECT * FROM app_private.creative_media_work_pending($1,$2)',[ws,limit])).rows);
+  return withTransaction(this.pool,{actorKind:'worker',workspaceId:ws,requestId:this.requestId},async t=>(await t.query<OfflineMediaWork>('SELECT * FROM app_private.creative_media_work_pending($1,$2,$3)',[ws,limit,includeObjects])).rows);
  }
 }

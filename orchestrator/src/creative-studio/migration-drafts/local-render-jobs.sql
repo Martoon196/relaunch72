@@ -23,7 +23,7 @@ CREATE TABLE app.creative_media_local_render_jobs (
  claim_token uuid,claim_until timestamptz,
  output_id uuid,
  error_code text CHECK(error_code IS NULL OR error_code IN
-  ('render_failed','renderer_unavailable','source_changed','output_invalid','tool_limit')),
+  ('render_failed','renderer_unavailable','source_changed','output_invalid','tool_limit','invalid_edit')),
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(workspace_id,id),UNIQUE(workspace_id,command_id),
@@ -104,7 +104,9 @@ BEGIN
   RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('id',j.id,'projectId',j.project_id,
    'revision',j.revision,'state',j.state,'sourceId',j.source_id,
    'sourceSha256',j.source_sha256,'planSha256',j.plan_sha256,
-   'outputId',j.output_id,'failureReason',j.error_code,'createdAt',j.created_at,'updatedAt',j.updated_at)
+   'outputId',j.output_id,'failureReason',j.error_code,
+   'willRetry',j.state='failed' AND j.attempts<3 AND j.error_code IN('render_failed','renderer_unavailable'),
+   'createdAt',j.created_at,'updatedAt',j.updated_at)
    ORDER BY j.created_at DESC)
    FROM app.creative_media_local_render_jobs j
    WHERE j.workspace_id=p_workspace),'[]'::jsonb);
@@ -161,8 +163,8 @@ BEGIN
     AND probe.source_sha256=source.sha256 AND probe.status='verified_technical') THEN
   RAISE EXCEPTION 'Independent source video probe must pass first' USING ERRCODE='55000'; END IF;
  IF EXISTS(SELECT 1 FROM app.creative_media_erasures WHERE workspace_id=p_workspace AND kind='source' AND id=source.id) THEN RAISE EXCEPTION 'This source was deleted. Choose another video.' USING ERRCODE='55000'; END IF;
- IF (SELECT sum(((c->>'endMs')::numeric-(c->>'startMs')::numeric)/(c->>'speed')::numeric) FROM jsonb_array_elements(project.plan->'clips') c)>300000 THEN RAISE EXCEPTION 'Videos can be up to five minutes long.' USING ERRCODE='22023'; END IF;
- IF EXISTS(SELECT 1 FROM jsonb_array_elements(project.plan->'clips') c WHERE (c->>'endMs')::bigint>(SELECT duration_ms FROM app.creative_media_video_probes WHERE workspace_id=p_workspace AND source_id=source.id) OR ((c->>'endMs')::numeric-(c->>'startMs')::numeric)/(c->>'speed')::numeric<1000) THEN RAISE EXCEPTION 'Clips must last at least one second and stay within the uploaded video.' USING ERRCODE='22023'; END IF;
+ PERFORM app_private.creative_media_validate_edit(project.plan,(SELECT duration_ms FROM app.creative_media_video_probes
+  WHERE workspace_id=p_workspace AND source_id=source.id AND status='verified_technical'));
  IF (SELECT count(*) FROM app.creative_media_local_render_jobs WHERE workspace_id=p_workspace AND state IN('queued','claimed'))>=20 OR (SELECT coalesce(sum(byte_length),0) FROM app.creative_media_local_render_outputs o WHERE workspace_id=p_workspace AND NOT EXISTS(SELECT 1 FROM app.creative_media_erasures e WHERE e.workspace_id=p_workspace AND e.kind='local_output' AND e.id=o.id AND e.erased_at IS NOT NULL))>=200000000 THEN RAISE EXCEPTION 'Media queue or output storage cap reached' USING ERRCODE='54000'; END IF;
  INSERT INTO app.creative_media_local_render_jobs(workspace_id,id,command_id,
    project_id,revision,source_id,source_sha256,plan_sha256,requested_by)
@@ -277,7 +279,7 @@ BEGIN
  IF p_action='fail' THEN
   IF p_bytes IS NOT NULL OR p_media IS NULL
    OR p_media->>'reason' NOT IN('render_failed','renderer_unavailable','source_changed',
-    'output_invalid','tool_limit') THEN
+    'output_invalid','tool_limit','invalid_edit') THEN
    RAISE EXCEPTION 'Safe failure code required' USING ERRCODE='22023'; END IF;
   UPDATE app.creative_media_local_render_jobs SET state='failed',error_code=p_media->>'reason',
    updated_at=clock_timestamp()

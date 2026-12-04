@@ -9,6 +9,9 @@ DECLARE o app.creative_media_local_render_outputs; r app.creative_media_local_ou
 BEGIN
  IF p_session IS NULL OR app_private.current_actor_kind() IS DISTINCT FROM 'user' THEN RAISE EXCEPTION 'Exact owner session required' USING ERRCODE='42501'; END IF;
  PERFORM app_private.seo_media_owner(p_workspace,p_session);
+ PERFORM pg_advisory_xact_lock(hashtextextended('rl72-media-lifecycle:'||p_workspace::text,0));
+ IF EXISTS(SELECT 1 FROM app.creative_media_erasures WHERE workspace_id=p_workspace AND kind='local_output' AND id=p_output) THEN
+  RAISE EXCEPTION 'This private video was deleted' USING ERRCODE='55000'; END IF;
  PERFORM pg_advisory_xact_lock(hashtextextended('rl72-local-output-review:'||p_workspace::text||':'||p_output::text,0));
  SELECT * INTO o FROM app.creative_media_local_render_outputs WHERE workspace_id=p_workspace AND id=p_output;
  SELECT * INTO r FROM app.creative_media_local_output_reviews WHERE workspace_id=p_workspace AND output_id=p_output ORDER BY revision DESC LIMIT 1;
