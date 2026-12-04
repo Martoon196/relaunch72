@@ -1,4 +1,5 @@
 import subprocess,os,time,json,signal,sys
+from collections import deque
 whole='--whole-command' in sys.argv
 os.makedirs('/tmp/rl72-render-evidence',exist_ok=True)
 strict=os.environ.get('RL72_MEDIA_MEMORY_STRICT_AS')=='true'
@@ -29,5 +30,9 @@ if whole:
  result['rendererOnly']=json.load(open('/tmp/rl72-render-evidence/measurement.json')) if os.path.exists('/tmp/rl72-render-evidence/measurement.json') else None
 else:result['rendererReceipts']=[json.loads(line) for line in open(log) if line.startswith('{')]
 path='/tmp/rl72-render-evidence/whole-command-memory.json' if whole else '/tmp/rl72-render-evidence/measurement.json'
-open(path,'w').write(json.dumps(result,indent=2));print(json.dumps(result,indent=2))
-if result['exitCode'] or killed:raise SystemExit(1)
+open(path,'w').write(json.dumps(result,indent=2));print(json.dumps(result,indent=2),flush=True)
+if result['exitCode'] or killed:
+ if whole:
+  with open(log,encoding='utf-8',errors='replace') as diagnostics:
+   sys.stderr.write(''.join(deque(diagnostics,maxlen=20))[-4000:])
+ raise SystemExit(1)
