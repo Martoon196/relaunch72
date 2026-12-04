@@ -83,6 +83,20 @@ export async function bootstrapMarketing(env:NodeJS.ProcessEnv):Promise<void> {
           const password=env.RL72_MARKETING_FIRST_PASSWORD;
           if(!password||password.length<12||password.length>1024)
             throw new MarketingOwnerSetupError('RL72_MARKETING_FIRST_PASSWORD must contain 12 to 1,024 characters');
+          // Migration 0117 seeds inactive MHP owners. Keep the original row and
+          // grants out of the Marketing login while making its address available.
+          const existing=await keeper.query<{id:string}>('SELECT id FROM app.users WHERE email=$1 FOR UPDATE',[email]);
+          if(existing.rows[0]){
+            const placeholder=await keeper.query(`UPDATE app.users AS u
+              SET email='inactive-mhp-'||u.id::text||'@rl72-marketing.invalid',updated_at=clock_timestamp(),row_version=row_version+1
+              WHERE u.id=$1 AND u.status='pending' AND u.password_hash IS NULL AND u.email_verified_at IS NULL
+                AND EXISTS(SELECT 1 FROM app.organization_memberships AS m WHERE m.user_id=u.id
+                  AND m.organization_id='ba41b1a4-9752-4dbf-8312-d04a0f03d0b8' AND m.role='owner' AND m.status='active')
+                AND EXISTS(SELECT 1 FROM app.entitlements AS e WHERE e.account_id=u.id
+                  AND e.source='manual' AND e.source_reference='mhp-owner-seed-0117')`,[existing.rows[0].id]);
+            if(placeholder.rowCount!==1)
+              throw new MarketingOwnerSetupError('The configured email already belongs to an existing account in the Marketing database');
+          }
           const passwordHash=await hashPassword(password);
           await keeper.query("INSERT INTO app.organizations(id,name,slug,kind) VALUES($1,'RL72 Marketing','rl72-marketing','direct_customer')",[MARKETING_ORGANIZATION]);
           await keeper.query("INSERT INTO app.users(id,email,status,password_hash) VALUES($1,$2,'active',$3)",[MARKETING_OWNER,email,passwordHash]);
